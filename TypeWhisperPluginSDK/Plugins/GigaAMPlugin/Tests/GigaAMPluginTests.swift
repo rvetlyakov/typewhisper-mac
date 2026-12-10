@@ -252,6 +252,29 @@ final class GigaAMPluginTests: XCTestCase {
         return try JSONDecoder().decode(GigaAMStreamingManifest.self, from: Data(json.utf8))
     }
 
+    func testStreamingAssetsRequireCompleteExternalWeights() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let graph = directory.appendingPathComponent("step.onnx")
+        let weights = directory.appendingPathComponent("step_weights.data")
+        let required = ["step.onnx"]
+        let inventory: [String: Int64] = ["step.onnx": 3, "step_weights.data": 4]
+        try Data([1, 2, 3]).write(to: graph)
+        XCTAssertFalse(GigaAMStreamingAssets.hasFiles(in: directory, required: required, inventory: inventory))
+        try Data([1, 2]).write(to: weights)
+        XCTAssertFalse(GigaAMStreamingAssets.hasFiles(in: directory, required: required, inventory: inventory))
+        try Data([1, 2, 3, 4]).write(to: weights)
+        XCTAssertTrue(GigaAMStreamingAssets.hasFiles(in: directory, required: required, inventory: inventory))
+        XCTAssertFalse(GigaAMStreamingAssets.hasFiles(in: directory, required: required, inventory: nil))
+        XCTAssertFalse(GigaAMStreamingAssets.hasFiles(
+            in: directory, required: required, inventory: ["step_weights.data": 4]
+        ))
+        XCTAssertFalse(GigaAMStreamingAssets.hasFiles(
+            in: directory, required: required, inventory: ["step.onnx": 3, "../escape": 4]
+        ))
+    }
+
     func testStreamingCacheRequiresAllNextStateOutputsBeforeUpdating() throws {
         var cache = GigaAMStreamingCache(prefix: "front", values: [10, 20])
         XCTAssertEqual(cache.inputs, ["front_0": 10, "front_1": 20])
