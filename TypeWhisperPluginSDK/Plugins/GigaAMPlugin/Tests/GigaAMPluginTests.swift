@@ -193,6 +193,24 @@ final class GigaAMPluginTests: XCTestCase {
         XCTAssertNil(buffer.finish())
     }
 
+    func testStreamingAudioConfigurationMatchesBundledPreprocessor() throws {
+        let manifest = try Self.streamingManifest(extraFields: """
+        , "fft_size": 320, "hop_size": 160, "feature_channels": 64, "center": false
+        """)
+        let config = try manifest.audioConfiguration()
+        XCTAssertEqual(config.channels, 64)
+        var buffer = GigaAMStreamingAudioBuffer(fftSize: config.fftSize, hopSize: config.hopSize)
+        XCTAssertTrue(buffer.append(Array(repeating: 0, count: 319)).isEmpty)
+        XCTAssertEqual(buffer.append([0]).count, 320)
+        XCTAssertEqual(buffer.pendingSampleCount, 160)
+        XCTAssertEqual(buffer.append(Array(repeating: 0, count: 160)).count, 320)
+        XCTAssertThrowsError(try Self.streamingManifest().audioConfiguration())
+        let incompatible = try Self.streamingManifest(extraFields: """
+        , "fft_size": 400, "hop_size": 160, "feature_channels": 64, "center": false
+        """)
+        XCTAssertThrowsError(try incompatible.audioConfiguration())
+    }
+
     func testStreamingManifestUsesExportedFrameGeometry() throws {
         let manifest = try Self.streamingManifest()
         try manifest.validateStates()
