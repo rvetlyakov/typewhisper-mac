@@ -15,12 +15,36 @@ installation, set `VOICE_PROBE_SIGNING_IDENTITY` to an available Developer ID
 Application identity, then notarize and staple the bundle through the
 developer's usual Apple workflow. Keep the experiment's bundle identity
 distinct from anything that ships. An ad-hoc signature is for local compile
-and bundle checks only. On the tested macOS 27.2.1 machine, registration returned
-success for the ad-hoc bundle, but neither the Text Input Source API nor
-Keyboard settings listed it. The exact rejection reason was not exposed.
+and bundle checks only. The build script does not upload anything to Apple.
+
+### Registration troubleshooting
+
+The probe bundle id follows the conventional `inputmethod` form, with a
+separate selectable `.en` mode and a matching IMK connection name. On the
+tested macOS 27.2.1 machine the original bundle, without these fields, did
+not enumerate. With the new metadata, both a locally signed ad-hoc build and
+a separate Apple Development-signed build enumerated. The mode advertised
+itself as enabled and selectable, but selection returned `paramErr (-50)`,
+and Keyboard settings did not offer the source. The existing ABC layout
+was still present. Registration status `0` is not proof of activation.
+
+To collect the inventory without changing the selected input source:
+
+```sh
+swift Experiments/VoiceInputMethod/check-source.swift \
+  "$HOME/Library/Input Methods/TypeWhisper Voice Probe.app"
+```
+
+Add `--register` only if you intend to ask macOS to register the installed user
+copy. The command never enables or selects it. On macOS 27, manually enabling a
+registered source may be needed even when programmatic enabling reports success
+([Keyman report](https://github.com/keymanapp/keyman/issues/16704)).
 [VietTelex's investigation](https://github.com/ptrinh/VietTelex/blob/main/docs/MACOS_IME_NOTES.md)
-reports a similar failure with unnotarized input methods. Do not disable system
-security or write directly to system input-source preferences.
+reports a similar visibility failure on unnotarized builds. An Apple
+Development identity cannot substitute for Developer ID for
+[Apple notarization](https://developer.apple.com/documentation/security/resolving-common-notarization-issues).
+A Developer ID-signed, notarized build has not been tested for this probe.
+Do not disable system security or edit system input-source preferences directly.
 
 ## Disposable field test
 
