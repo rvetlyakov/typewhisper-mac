@@ -69,6 +69,54 @@ public protocol HostManagedPolicyProviding: Sendable {
     var modelDownloadRefusal: String? { get }
 }
 
+/// Hosts with Premium report the access, so a plugin that needs Premium can check it.
+///
+/// Read it on any thread. The host posts `Notification.Name.typeWhisperPremiumAccessDidChange`
+/// on the main thread after any of these values changed.
+public protocol HostPremiumAccessProviding: Sendable {
+    /// True with a commercial license or a Premium account.
+    var hasPremiumAccess: Bool { get }
+
+    /// True with a commercial license the host verified itself.
+    var hasCommercialLicense: Bool { get }
+
+    /// The Premium account entitlement exactly as the server signed it: the claims as
+    /// JSON and their P-256 signature (SHA-256, raw 64 bytes), both base64url without
+    /// padding, joined by a dot. Nil while no account is signed in or it holds no
+    /// entitlement. A plugin verifies the signature with the key it trusts.
+    var signedPremiumAccountEntitlement: String? { get }
+
+    /// Opens the settings where the user gets or manages Premium.
+    func showPremiumAccess()
+}
+
+public extension Notification.Name {
+    /// Posted by the host on the main thread after Premium access changed.
+    static let typeWhisperPremiumAccessDidChange = Notification.Name("com.typewhisper.premiumAccessDidChange")
+}
+
+public extension HostServices {
+    /// False on hosts without Premium.
+    var hasPremiumAccess: Bool {
+        (self as? any HostPremiumAccessProviding)?.hasPremiumAccess ?? false
+    }
+
+    /// False on hosts without Premium.
+    var hasCommercialLicense: Bool {
+        (self as? any HostPremiumAccessProviding)?.hasCommercialLicense ?? false
+    }
+
+    /// Nil on hosts without Premium.
+    var signedPremiumAccountEntitlement: String? {
+        (self as? any HostPremiumAccessProviding)?.signedPremiumAccountEntitlement
+    }
+
+    /// Does nothing on hosts without Premium.
+    func showPremiumAccess() {
+        (self as? any HostPremiumAccessProviding)?.showPremiumAccess()
+    }
+}
+
 /// Thrown by `HostServices.requireModelDownloadAllowed()`; the description is the host's localized reason.
 public struct PluginModelDownloadRefusedError: LocalizedError, Equatable, Sendable {
     public let reason: String
@@ -1106,7 +1154,7 @@ public enum PluginAudioUploadEncoder {
             channels: 1,
             interleaved: false
         ) else {
-            throw PluginTranscriptionError.apiError("Failed to create compressed upload format")
+            throw PluginTranscriptionError.apiError(String(localized: "Failed to create compressed upload format"))
         }
 
         do {
@@ -1124,7 +1172,7 @@ public enum PluginAudioUploadEncoder {
                     pcmFormat: format,
                     frameCapacity: AVAudioFrameCount(count)
                 ) else {
-                    throw PluginTranscriptionError.apiError("Failed to create compressed upload buffer")
+                    throw PluginTranscriptionError.apiError(String(localized: "Failed to create compressed upload buffer"))
                 }
                 buffer.frameLength = AVAudioFrameCount(count)
                 samples.withUnsafeBufferPointer { pointer in
@@ -1153,19 +1201,19 @@ public enum PluginTranscriptionError: LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .notConfigured:
-            "Cloud provider not configured. Please set an API key."
+            String(localized: "Cloud provider not configured. Please set an API key.")
         case .noModelSelected:
-            "No cloud model selected."
+            String(localized: "No cloud model selected.")
         case .invalidApiKey:
-            "Invalid API key. Please check your API key and try again."
+            String(localized: "Invalid API key. Please check your API key and try again.")
         case .rateLimited:
-            "Rate limit or quota exceeded. Check your provider's usage limits and credit balance, or wait and try again."
+            String(localized: "Rate limit or quota exceeded. Check your provider's usage limits and credit balance, or wait and try again.")
         case .fileTooLarge:
-            "Audio file too large for the API."
+            String(localized: "Audio file too large for the API.")
         case .apiError(let message):
-            "API error: \(message)"
+            String(localized: "API error: \(message)")
         case .networkError(let message):
-            "Network error: \(message)"
+            String(localized: "Network error: \(message)")
         }
     }
 }
