@@ -647,6 +647,90 @@
           }
         }
       }
+    },
+    "Streaming transcription": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Streaming-Transkription"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transcripción en streaming"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ストリーミング文字起こし"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "流式转写"
+          }
+        }
+      }
+    },
+    "Streaming context": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Streaming-Kontext"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Contexto de streaming"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ストリーミングのコンテキスト"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "流式上下文"
+          }
+        }
+      }
+    },
+    "Smaller contexts reduce the model's lookahead. Actual dictation latency also depends on processing time.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kleinere Kontexte verringern den Vorschaukontext des Modells. Die tatsächliche Diktierlatenz hängt auch von der Verarbeitungszeit ab."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Los contextos más pequeños reducen la anticipación del modelo. La latencia real del dictado también depende del tiempo de procesamiento."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンテキストを短くするとモデルの先読みが減ります。実際の音声入力の遅延は処理時間にも左右されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "较小的上下文可减少模型的前瞻范围。实际听写延迟还取决于处理时间。"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
