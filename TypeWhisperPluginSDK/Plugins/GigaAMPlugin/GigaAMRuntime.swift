@@ -269,7 +269,7 @@ struct GigaAMGreedyDecoder<Prediction, State> {
 
 /// Buffers mono PCM for a center=false feature extractor. Each returned waveform contains
 /// complete FFT windows; the next packet retains their overlap plus any incomplete hop.
-/// Geometry is supplied by the model export (GigaAM defaults to 400/160 at 16 kHz).
+/// Geometry is supplied by the model export (GigaAM v4 uses 320/160 at 16 kHz).
 struct GigaAMStreamingAudioBuffer {
     let fftSize: Int
     let hopSize: Int
@@ -392,6 +392,10 @@ struct GigaAMStreamingManifest: Decodable {
     let modelName: String
     let batched: Bool?
     let ctcLabels: [String]?
+    let fftSize: Int?
+    let hopSize: Int?
+    let featureChannels: Int?
+    let center: Bool?
     let predictionHiddenSize: Int?
     let predictionLayers: Int?
     let maxSymbolsPerStep: Int?
@@ -417,6 +421,15 @@ struct GigaAMStreamingManifest: Decodable {
             throw GigaAMRuntimeError.invalidStreamingManifest
         }
         return Int(frames) * subsamplingFactor
+    }
+
+    /// The bundled GigaAM v3 feature extractor is also used for v4 and Multilingual v2.
+    /// Reject a checkpoint with different acoustics instead of silently shifting mel frames.
+    func audioConfiguration() throws -> (fftSize: Int, hopSize: Int, channels: Int) {
+        guard fftSize == 320, hopSize == 160, featureChannels == 64, center == false else {
+            throw GigaAMRuntimeError.invalidStreamingManifest
+        }
+        return (320, 160, 64)
     }
 
     /// The TypeWhisper export records the E2E predictor geometry and decoder limit
@@ -468,6 +481,10 @@ struct GigaAMStreamingManifest: Decodable {
         case modelName = "model_name"
         case batched
         case ctcLabels = "ctc_labels"
+        case fftSize = "fft_size"
+        case hopSize = "hop_size"
+        case featureChannels = "feature_channels"
+        case center
         case predictionHiddenSize = "prediction_hidden_size"
         case predictionLayers = "prediction_layers"
         case maxSymbolsPerStep = "max_symbols_per_step"
