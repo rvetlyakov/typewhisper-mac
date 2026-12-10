@@ -16,6 +16,7 @@ def main():
     parser.add_argument("--model", choices=("v4_rnnt", "multilingual_v2_rnnt"), default="v4_rnnt")
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--int8", action="store_true", help="Quantize encoder MatMul/Gemm weights for CPU experiments")
+    parser.add_argument("--reference-audio", type=Path, help="Optional 16 kHz mono PCM WAV for PyTorch token parity")
     args = parser.parse_args()
     destination = args.output_dir.expanduser().resolve()
     if destination.exists():
@@ -102,6 +103,24 @@ def main():
                 if "context_frames" not in {item.name for item in session.get_inputs()}:
                     raise RuntimeError("Expected a dynamic-context encoder")
             del session
+
+        if args.reference_audio:
+            import soundfile as sf
+
+            samples, sample_rate = sf.read(args.reference_audio, dtype="float32")
+            if sample_rate != 16_000 or samples.ndim != 1:
+                raise ValueError("Reference audio must be 16 kHz mono")
+            waveform = torch.from_numpy(samples)
+            reference = {}
+            for context in (160, 320, 640):
+                stream.set_future_context_ms(context)
+                for packet in waveform.split(1600):
+                    stream.transcribe_partial(packet)
+                stream.flush()
+                reference[str(context)] = [int(token) for token in stream.decoder_states["e2e"].tokens]
+            (bundle / "reference-tokens.json").write_text(
+                json.dumps(reference, indent=2) + "\n", encoding="utf-8",
+            )
 
         bundle.rename(destination)
     print(f"Installed streaming assets: {destination}")
