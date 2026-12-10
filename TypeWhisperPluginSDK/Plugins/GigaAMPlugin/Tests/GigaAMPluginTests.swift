@@ -81,6 +81,86 @@ final class GigaAMPluginTests: XCTestCase {
         XCTAssertEqual(GigaAMRuntime.argmax([0.1, 0.9, 0.3, 0.9]), 1)
     }
 
+    func testStreamingAudioBufferPreservesFFTOverlapAcrossPackets() {
+        var buffer = GigaAMStreamingAudioBuffer(fftSize: 400, hopSize: 160)
+        let samples = (0..<881).map { Float($0) }
+        XCTAssertTrue(buffer.append(Array(samples[0..<399])).isEmpty)
+        XCTAssertEqual(buffer.append(Array(samples[399..<400])), Array(samples[0..<400]))
+        XCTAssertEqual(buffer.pendingSampleCount, 240)
+        XCTAssertTrue(buffer.append(Array(samples[400..<559])).isEmpty)
+        XCTAssertEqual(buffer.append(Array(samples[559..<560])), Array(samples[160..<560]))
+        XCTAssertEqual(buffer.append(Array(samples[560..<881])), Array(samples[320..<880]))
+        XCTAssertEqual(buffer.pendingSampleCount, 241)
+        XCTAssertTrue(buffer.append([]).isEmpty)
+        buffer.reset()
+        XCTAssertEqual(buffer.pendingSampleCount, 0)
+        XCTAssertEqual(buffer.append(Array(samples[0..<400])), Array(samples[0..<400]))
+    }
+
+    func testStreamingAudioBufferFramingDoesNotDependOnPacketBoundaries() {
+        let samples = (0..<1_537).map { Float($0) }
+        func windows(_ waveform: [Float]) -> [[Float]] {
+            guard waveform.count >= 400 else { return [] }
+            return stride(from: 0, through: waveform.count - 400, by: 160).map {
+                Array(waveform[$0..<($0 + 400)])
+            }
+        }
+
+        var whole = GigaAMStreamingAudioBuffer(fftSize: 400, hopSize: 160)
+        let expected = windows(whole.append(samples))
+        for packetSize in [1, 159, 160, 399, 512, 1_000] {
+            var split = GigaAMStreamingAudioBuffer(fftSize: 400, hopSize: 160)
+            var actual: [[Float]] = []
+            for start in stride(from: 0, to: samples.count, by: packetSize) {
+                actual.append(contentsOf: windows(split.append(Array(samples[start..<min(start + packetSize, samples.count)]))))
+            }
+            XCTAssertEqual(actual, expected, "packet size: \(packetSize)")
+            XCTAssertEqual(split.pendingSampleCount, whole.pendingSampleCount)
+        }
+    }
+
+    func testStatefulRNNTDecodingMatchesUninterruptedDecoding() throws {
+        // Blank advances the encoder frame but not the recurrent predictor.
+        // Frame 2 reaches the per-frame token limit without emitting a blank.
+        let emissions = [[5, 0], [0], [7, 8, 9], [0]]
+        func run(_ packets: [Int]) throws -> (tokens: [Int], predictorTokens: [Int], predictorStates: [Int]) {
+            var decoder = GigaAMGreedyDecoder<Int, Int>(blankID: 0, initialState: 0, maxTokensPerFrame: 3)
+            var tokens: [Int] = []
+            var predictorTokens: [Int] = []
+            var predictorStates: [Int] = []
+            var frameOffset = 0
+            var cursors = [Int](repeating: 0, count: emissions.count)
+            for count in packets {
+                let emitted = try decoder.decode(frameCount: count) { token, state in
+                    predictorTokens.append(token)
+                    predictorStates.append(state)
+                    return (token, state + 1)
+                } selectToken: { frame, _ in
+                    let index = frameOffset + frame
+                    let token = emissions[index][cursors[index]]
+                    cursors[index] += 1
+                    return token
+                }
+                tokens.append(contentsOf: emitted)
+                frameOffset += count
+            }
+            return (tokens, predictorTokens, predictorStates)
+        }
+
+        let whole = try run([4])
+        let split = try run([1, 0, 1, 1, 1])
+        XCTAssertEqual(whole.tokens, [5, 7, 8, 9])
+        XCTAssertEqual(whole.predictorTokens, [0, 5, 7, 8, 9])
+        XCTAssertEqual(whole.predictorStates, [0, 1, 2, 3, 4])
+        XCTAssertEqual(split.tokens, whole.tokens)
+        XCTAssertEqual(split.predictorTokens, whole.predictorTokens)
+        XCTAssertEqual(split.predictorStates, whole.predictorStates)
+    }
+
+    func testStreamingContextChoicesMatchGigaAMV4() {
+        XCTAssertEqual(GigaAMStreamingContext.allCases.map(\.rawValue), [160, 320, 640])
+    }
+
     func testChunkAfterMidSentenceCutStartsLowercase() {
         let progress = GigaAMTranscriptProgress()
         XCTAssertEqual(progress.continuing("Спустя десять лет"), "Спустя десять лет")
