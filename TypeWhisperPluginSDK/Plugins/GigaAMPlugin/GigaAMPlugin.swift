@@ -9,7 +9,8 @@ import SwiftUI
 @objc(GigaAMPlugin)
 final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionModelCatalogProviding,
     DictionaryTermsCapabilityProviding, PluginSettingsActivityReporting, PluginDownloadedModelManaging,
-    PassiveModelRestoreProviding, @unchecked Sendable {
+    PassiveModelRestoreProviding, LiveTranscriptionCapablePlugin, LiveTranscriptionModelSupportProviding,
+    LiveTranscriptionProgressModeProviding, @unchecked Sendable {
     static let pluginId = "com.typewhisper.gigaam"
     static let pluginName = "GigaAM"
 
@@ -175,7 +176,74 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
     }
 
     var supportsTranslation: Bool { false }
-    var supportsStreaming: Bool { false }
+    var supportsStreaming: Bool { supportsLiveTranscriptionSession(forModelId: nil) }
+    var liveTranscriptionProgressMode: LiveTranscriptionProgressMode { .completeSnapshot }
+
+    private func streamingDirectory(for files: GigaAMModelFiles) -> URL? {
+        modelsDirectory?.appendingPathComponent("streaming", isDirectory: true)
+            .appendingPathComponent(files.rawValue, isDirectory: true)
+    }
+
+    var streamingContext: GigaAMStreamingContext {
+        activationLock.withLock {
+            let raw = host?.userDefault(forKey: "streamingContextMs") as? Int
+            return raw.flatMap(GigaAMStreamingContext.init(rawValue:)) ?? .balanced
+        }
+    }
+
+    func setStreamingContext(_ context: GigaAMStreamingContext) {
+        activationLock.withLock {
+            host?.setUserDefault(context.rawValue, forKey: "streamingContextMs")
+            host?.notifyCapabilitiesChanged()
+        }
+    }
+
+    func supportsLiveTranscriptionSession(forModelId modelId: String?) -> Bool {
+        activationLock.withLock {
+            guard let id = modelId ?? selectedModelId,
+                  let definition = Self.availableModels.first(where: { $0.id == id }),
+                  definition.files != .v3,
+                  let directory = streamingDirectory(for: definition.files) else { return false }
+            return GigaAMStreamingRuntime.hasModel(in: directory, files: definition.files)
+        }
+    }
+
+    func createLiveTranscriptionSession(
+        language: String?, translate: Bool, prompt: String?,
+        onProgress: @Sendable @escaping (String) -> Bool
+    ) async throws -> any LiveTranscriptionSession {
+        guard !translate else { throw PluginTranscriptionError.apiError("GigaAM cannot translate.") }
+        let (batch, directory, context, generation) = try activationLock.withLock {
+            guard let runtime, loadedModelId == selectedModelId,
+                  runtime.files != .v3, let directory = streamingDirectory(for: runtime.files),
+                  GigaAMStreamingRuntime.hasModel(in: directory, files: runtime.files) else {
+                throw PluginTranscriptionError.notConfigured
+            }
+            return (runtime, directory, streamingContext, activationID)
+        }
+        guard let preprocessorURL = Self.preprocessorURL else {
+            throw PluginTranscriptionError.notConfigured
+        }
+        do {
+            return try await PluginLocalInferenceGate.shared.withLock { [self] in
+                let model = try batch.streamingRuntime(directory: directory, preprocessorURL: preprocessorURL)
+                try Task.checkCancellation()
+                guard activationLock.withLock({ generation == activationID && runtime === batch }) else {
+                    throw CancellationError()
+                }
+                return try GigaAMLiveSession(
+                    runtime: model, context: context, language: language,
+                    detectedLanguage: batch.files.transcriptLanguage(for: language), onProgress: onProgress
+                )
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as PluginTranscriptionError {
+            throw error
+        } catch {
+            throw PluginTranscriptionError.apiError("GigaAM streaming failed: \(error.localizedDescription)")
+        }
+    }
     var dictionaryTermsSupport: DictionaryTermsSupport { .unsupported }
 
     func transcribe(
