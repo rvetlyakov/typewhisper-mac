@@ -92,7 +92,6 @@ final class StreamingHandler: @unchecked Sendable {
     @MainActor private var finalizationTask: Task<FinishOutcome, Never>?
     @MainActor private var finalizationGeneration: UInt64 = 0
     @MainActor private var streamingStopGeneration: UInt64 = 0
-    private let progressText = OSAllocatedUnfairLock(initialState: "")
     private let sharedState = OSAllocatedUnfairLock(initialState: SharedState())
 
     private let modelManager: ModelManagerService
@@ -187,7 +186,8 @@ final class StreamingHandler: @unchecked Sendable {
                         // hallucination, not a sign the session still transcribes.
                         if let stablePreview = self.processPreviewUpdate(
                             text,
-                            audioGate: self.currentLivePreviewAudioGateSnapshot(),
+                            sessionGeneration: sessionGeneration,
+                            useAudioGate: true,
                             persist: true,
                             replacesPreviousPreview: replacesLiveSessionPreview
                         ) {
@@ -235,7 +235,7 @@ final class StreamingHandler: @unchecked Sendable {
                     task: task,
                     cloudModelOverride: cloudModelOverride,
                     normalizeNumbers: normalizeNumbers,
-                    finishRequested: finishRequested,
+                    sessionGeneration: sessionGeneration,
                     stateCheck: stateCheck
                 )
             }
@@ -304,12 +304,12 @@ final class StreamingHandler: @unchecked Sendable {
         let (sessionGeneration, language, languageCandidates, task, normalizeNumbers) = sharedState.withLock {
             ($0.sessionGeneration, $0.configuredLanguage, $0.configuredLanguageCandidates, $0.task, $0.normalizeNumbers)
         }
-        let delta = nextBufferDelta(finalSamples: finalSamples)
+        let tail = nextBufferDelta(sessionGeneration: generation, finalSamples: finalSamples) ?? []
 
         do {
-            if !delta.samples.isEmpty {
-                try await appendToLiveSession(delta.samples, handle: handle, sessionGeneration: sessionGeneration)
-                logger.info("Finish timing: tail appendAudio done elapsedMs=\(elapsedMs(), privacy: .public) tailSamples=\(delta.samples.count, privacy: .public)")
+            if !tail.isEmpty {
+                try await appendToLiveSession(tail, handle: handle, sessionGeneration: sessionGeneration)
+                logger.info("Finish timing: tail appendAudio done elapsedMs=\(elapsedMs(), privacy: .public) tailSamples=\(tail.count, privacy: .public)")
             }
             try Task.checkCancellation()
             let result = try await modelManager.finishLiveTranscriptionSession(
@@ -349,12 +349,11 @@ final class StreamingHandler: @unchecked Sendable {
             clearStreamingState(notifyStreamingStopped: true)
 
             let finalText = finalResult.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            progressText.withLock { $0 = finalText }
             sharedState.withLock { $0.confirmedStreamingText = finalText }
             return .finished(finalResult)
         } catch {
             // The tail or the provider's final words may be missing from the preview.
-            logger.warning("Finalizing live transcription failed, transcribing the full recording: \(error.localizedDescription, privacy: .public) [flushedTailSamples=\(String(describing: delta.samples.count), privacy: .public), elapsedMs=\(elapsedMs(), privacy: .public)]")
+            logger.warning("Finalizing live transcription failed, transcribing the full recording: \(error.localizedDescription, privacy: .public) [flushedTailSamples=\(String(describing: tail.count), privacy: .public), elapsedMs=\(elapsedMs(), privacy: .public)]")
             await modelManager.cancelLiveTranscriptionSession(handle)
             guard sharedState.withLock({ $0.sessionGeneration == generation }) else { return .noLiveSession }
             clearStreamingState(notifyStreamingStopped: true)
@@ -495,12 +494,14 @@ final class StreamingHandler: @unchecked Sendable {
             guard await stateCheck() else { break }
             guard !Task.isCancelled, !finishRequested.withLock({ $0 }),
                   sharedState.withLock({ $0.sessionGeneration == sessionGeneration }) else { break }
-            let delta = nextBufferDelta()
+            guard let samples = nextBufferDelta(sessionGeneration: sessionGeneration) else { break }
 
-            if !delta.samples.isEmpty,
-               let handle = sharedState.withLock({ $0.liveSessionHandle }) {
+            if !samples.isEmpty,
+               let handle = sharedState.withLock({ state in
+                   state.sessionGeneration == sessionGeneration ? state.liveSessionHandle : nil
+               }) {
                 do {
-                    try await appendToLiveSession(delta.samples, handle: handle, sessionGeneration: sessionGeneration)
+                    try await appendToLiveSession(samples, handle: handle, sessionGeneration: sessionGeneration)
                 } catch {
                     logger.warning("Live transcription append failed: \(error.localizedDescription)")
                     sharedState.withLock { state in
@@ -523,13 +524,13 @@ final class StreamingHandler: @unchecked Sendable {
         task: TranscriptionTask,
         cloudModelOverride: String?,
         normalizeNumbers: Bool?,
-        finishRequested: OSAllocatedUnfairLock<Bool>,
+        sessionGeneration: UInt64,
         stateCheck: @escaping @MainActor @Sendable () -> Bool
     ) async {
-        await Self.waitForNextPoll(steps: 60, finishRequested: finishRequested)
+        try? await Task.sleep(for: .seconds(3))
 
-        while !Task.isCancelled && !finishRequested.withLock({ $0 }) {
-            guard await stateCheck() else { break }
+        while !Task.isCancelled {
+            guard await stateCheck(), !Task.isCancelled else { break }
             let buffer = recentBufferProvider(Self.fallbackPreviewWindowDuration)
             let bufferDuration = Double(buffer.count) / 16000.0
             let audioActivity = Self.livePreviewAudioActivity(in: buffer)
@@ -547,19 +548,19 @@ final class StreamingHandler: @unchecked Sendable {
                         normalizeNumbers: normalizeNumbers,
                         onProgress: { [weak self] text in
                             guard let self, !Task.isCancelled else { return false }
-                            _ = self.processPreviewUpdate(text, audioGate: nil, persist: false)
+                            _ = self.processPreviewUpdate(text, sessionGeneration: sessionGeneration, useAudioGate: false, persist: false)
                             return true
                         }
                     )
                     guard !Task.isCancelled else { return }
-                    _ = processPreviewUpdate(result.text, audioGate: nil, persist: true)
+                    _ = processPreviewUpdate(result.text, sessionGeneration: sessionGeneration, useAudioGate: false, persist: true)
                 } catch {
                     guard !Task.isCancelled else { return }
                     logger.warning("Streaming preview error: \(error.localizedDescription)")
                 }
             }
 
-            await Self.waitForNextPoll(steps: 60, finishRequested: finishRequested)
+            try? await Task.sleep(for: .seconds(3))
         }
     }
 
@@ -571,18 +572,26 @@ final class StreamingHandler: @unchecked Sendable {
         }
     }
 
-    private func nextBufferDelta(finalSamples: [Float]? = nil) -> (samples: [Float], nextOffset: Int) {
-        let sampleCursor = sharedState.withLock { $0.sampleCursor }
+    private func nextBufferDelta(sessionGeneration: UInt64, finalSamples: [Float]? = nil) -> [Float]? {
+        guard let sampleCursor = sharedState.withLock({ state in
+            state.sessionGeneration == sessionGeneration ? state.sampleCursor : nil
+        }) else { return nil }
+
+        let delta: (samples: [Float], nextOffset: Int)
         if let finalSamples {
             let clampedOffset = max(0, min(sampleCursor, finalSamples.count))
-            let samples = Array(finalSamples.dropFirst(clampedOffset))
-            sharedState.withLock { $0.sampleCursor = finalSamples.count }
-            return (samples, finalSamples.count)
+            delta = (Array(finalSamples.dropFirst(clampedOffset)), finalSamples.count)
+        } else {
+            // The recorder's buffer provider runs outside this lock. Stop or restart
+            // may have replaced the session while it was collecting samples.
+            delta = bufferDeltaProvider(sampleCursor)
         }
 
-        let delta = bufferDeltaProvider(sampleCursor)
-        sharedState.withLock { $0.sampleCursor = delta.nextOffset }
-        return delta
+        return sharedState.withLock { state in
+            guard state.sessionGeneration == sessionGeneration else { return nil }
+            state.sampleCursor = delta.nextOffset
+            return delta.samples
+        }
     }
 
     private func resetStreamingState() {
@@ -595,12 +604,12 @@ final class StreamingHandler: @unchecked Sendable {
             state.task = .transcribe
             state.sampleCursor = 0
             state.liveSessionAppendFailed = false
+            state.livePreviewAudioGate = LivePreviewAudioGate()
             state.lastLiveSessionText = ""
             state.longestLiveSessionTextLength = 0
             state.speechSentSinceLiveSessionText = 0
             state.sessionGeneration &+= 1
         }
-        progressText.withLock { $0 = "" }
     }
 
     /// Clears state when a session ends on its own. A cancelled session skips this: the
@@ -620,9 +629,10 @@ final class StreamingHandler: @unchecked Sendable {
         }
     }
 
-    private func recordLivePreviewAudio(_ samples: [Float]) -> LivePreviewAudioActivity {
+    private func recordLivePreviewAudio(_ samples: [Float], sessionGeneration: UInt64) -> LivePreviewAudioActivity {
         let activity = Self.livePreviewAudioActivity(in: samples)
         sharedState.withLock { state in
+            guard state.sessionGeneration == sessionGeneration else { return }
             _ = state.livePreviewAudioGate.update(with: activity)
         }
         return activity
@@ -635,7 +645,7 @@ final class StreamingHandler: @unchecked Sendable {
         handle: ModelManagerService.LiveTranscriptionSessionHandle,
         sessionGeneration: UInt64
     ) async throws {
-        let activity = recordLivePreviewAudio(samples)
+        let activity = recordLivePreviewAudio(samples, sessionGeneration: sessionGeneration)
         try await handle.session.appendAudio(samples: samples)
         sharedState.withLock { state in
             guard state.sessionGeneration == sessionGeneration else { return }
@@ -657,36 +667,32 @@ final class StreamingHandler: @unchecked Sendable {
         }
     }
 
-    private func currentLivePreviewAudioGateSnapshot() -> LivePreviewAudioGateSnapshot {
-        sharedState.withLock { $0.livePreviewAudioGate.snapshot }
-    }
-
     @discardableResult
     private func processPreviewUpdate(
         _ text: String,
-        audioGate: LivePreviewAudioGateSnapshot?,
+        sessionGeneration: UInt64,
+        useAudioGate: Bool,
         persist: Bool,
         replacesPreviousPreview: Bool = false
     ) -> String? {
         let preview = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !preview.isEmpty else { return nil }
 
-        let confirmed = progressText.withLock { $0 }
-        let stable = replacesPreviousPreview
-            ? preview
-            : Self.stabilizeText(confirmed: confirmed, new: preview)
-        if Self.shouldSuppressLivePreviewUpdate(confirmed: confirmed, stable: stable, audioGate: audioGate) {
-            logger.debug("Live transcript preview update suppressed during sustained silence")
-            return nil
+        let stable = sharedState.withLock { state -> String? in
+            guard state.sessionGeneration == sessionGeneration else { return nil }
+            let confirmed = state.confirmedStreamingText
+            let stable = replacesPreviousPreview ? preview : Self.stabilizeText(confirmed: confirmed, new: preview)
+            let audioGate = useAudioGate ? state.livePreviewAudioGate.snapshot : nil
+            guard !Self.shouldSuppressLivePreviewUpdate(confirmed: confirmed, stable: stable, audioGate: audioGate) else {
+                return nil
+            }
+            if persist { state.confirmedStreamingText = stable }
+            return stable
         }
-
-        if persist {
-            progressText.withLock { $0 = stable }
-            sharedState.withLock { $0.confirmedStreamingText = stable }
-        }
-
+        guard let stable else { return nil }
         Task { @MainActor [weak self] in
-            self?.onPartialTextUpdate?(stable)
+            guard let self, self.sharedState.withLock({ $0.sessionGeneration == sessionGeneration }) else { return }
+            self.onPartialTextUpdate?(stable)
         }
         return stable
     }

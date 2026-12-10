@@ -1966,6 +1966,110 @@ final class StreamingHandlerTests: XCTestCase {
         XCTAssertFalse(finalCancellation.observedDuringAppend)
     }
 
+    func testReplacedSessionCannotPublishLatePreview() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+        let plugin = MockLivePlugin()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+        PluginManager.shared.loadedPlugins = [LoadedPlugin(
+            manifest: PluginManifest(id: MockLivePlugin.pluginId, name: MockLivePlugin.pluginName,
+                                     version: "1.0.0", principalClass: "MockLivePlugin"),
+            instance: plugin, bundle: Bundle.main, sourceURL: appSupportDirectory, isEnabled: true
+        )]
+        let manager = ModelManagerService()
+        manager.selectProvider(plugin.providerId)
+        let handler = StreamingHandler(modelManager: manager, bufferProvider: { [] }, recentBufferProvider: { _ in [] },
+                                       bufferDeltaProvider: { offset in offset == 0 ? (Array(repeating: 0.25, count: 1600), 1600) : ([], offset) },
+                                       bufferedDurationProvider: { 0.1 })
+        defer { handler.stop() }
+        var previews: [String] = []
+        handler.onPartialTextUpdate = { previews.append($0) }
+        await plugin.session.setProgressUpdates(["Old session text", "New session text"])
+        await plugin.session.prepareToBlockNextAppend()
+        func start() {
+            handler.start(streamPrompt: "", engineOverrideId: plugin.providerId, selectedProviderId: plugin.providerId,
+                          languageSelection: .exact("en"), task: .transcribe, cloudModelOverride: nil,
+                          allowLiveTranscription: true, stateCheck: { true })
+        }
+        start()
+        for _ in 0..<100 {
+            if await plugin.session.isAppendBlocked() { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let blocked = await plugin.session.isAppendBlocked()
+        XCTAssertTrue(blocked)
+        guard blocked else { return }
+        handler.stop()
+        start()
+        await plugin.session.releaseBlockedAppend()
+        for _ in 0..<100 {
+            if previews.contains(where: { $0.contains("New session text") }) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(previews.contains(where: { $0.contains("Old session text") }))
+        XCTAssertTrue(previews.contains(where: { $0.contains("New session text") }))
+    }
+
+    func testReplacedSessionCannotAdvanceReplacementAudioCursor() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+        let plugin = MockLivePlugin()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+        PluginManager.shared.loadedPlugins = [LoadedPlugin(
+            manifest: PluginManifest(id: MockLivePlugin.pluginId, name: MockLivePlugin.pluginName,
+                                     version: "1.0.0", principalClass: "MockLivePlugin"),
+            instance: plugin, bundle: Bundle.main, sourceURL: appSupportDirectory, isEnabled: true
+        )]
+        let manager = ModelManagerService()
+        manager.selectProvider(plugin.providerId)
+        let requestedOffsets = OSAllocatedUnfairLock(initialState: [Int]())
+        let releaseOldDelta = DispatchSemaphore(value: 0)
+        let handler = StreamingHandler(
+            modelManager: manager, bufferProvider: { [] }, recentBufferProvider: { _ in [] },
+            bufferDeltaProvider: { offset in
+                let request = requestedOffsets.withLock { offsets in
+                    offsets.append(offset)
+                    return offsets.count
+                }
+                if request == 1 {
+                    // Hold the old buffer read across stop/reset without blocking MainActor.
+                    _ = releaseOldDelta.wait(timeout: .now() + .seconds(5))
+                    return (Array(repeating: 0.25, count: 1600), 1600)
+                }
+                return ([], offset)
+            },
+            bufferedDurationProvider: { 0.1 }
+        )
+        defer {
+            releaseOldDelta.signal()
+            handler.stop()
+        }
+        func start() {
+            handler.start(streamPrompt: "", engineOverrideId: plugin.providerId, selectedProviderId: plugin.providerId,
+                          languageSelection: .exact("en"), task: .transcribe, cloudModelOverride: nil,
+                          allowLiveTranscription: true, stateCheck: { true })
+        }
+
+        start()
+        for _ in 0..<100 {
+            if requestedOffsets.withLock({ !$0.isEmpty }) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        guard requestedOffsets.withLock({ $0.count == 1 }) else {
+            return XCTFail("The old session never started its first buffer read")
+        }
+        handler.stop()
+        start()
+        releaseOldDelta.signal()
+
+        for _ in 0..<100 {
+            if requestedOffsets.withLock({ $0.count >= 2 }) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(requestedOffsets.withLock { Array($0.prefix(2)) }, [0, 0],
+                       "The replacement recording must read its audio from offset zero")
+    }
+
     func testReplacedSessionAppendFailureDoesNotFailNextSession() async throws {
         let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
         defer { TestSupport.remove(appSupportDirectory) }
