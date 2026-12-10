@@ -365,22 +365,45 @@ final class GigaAMPluginTests: XCTestCase {
         let modelURL = URL(fileURLWithPath: directory)
         let contexts = GigaAMStreamingRuntime.availableContexts(in: modelURL, files: files)
         XCTAssertFalse(contexts.isEmpty)
+        let benchmark = environment["GIGAAM_BENCHMARK"] == "1"
+        let initializationStart = ProcessInfo.processInfo.systemUptime
         let runtime = try GigaAMStreamingRuntime(
             directory: modelURL, files: files, preprocessorURL: try XCTUnwrap(GigaAMPlugin.preprocessorURL)
         )
+        if benchmark {
+            let initializationMs = (ProcessInfo.processInfo.systemUptime - initializationStart) * 1_000
+            print("GIGAAM_BENCHMARK_COLD_INIT_MS=\(initializationMs)")
+        }
         let samples = try Self.pcmSamples(Data(contentsOf: URL(fileURLWithPath: audio)))
         XCTAssertGreaterThan(samples.count, 16_000, "Use a speech fixture longer than one second")
         let language = environment["GIGAAM_LANGUAGE"]
         for context in contexts {
             func transcribe(packetSize: Int) throws -> (text: String, tokens: [Int], hadPartial: Bool) {
+                let startTime = ProcessInfo.processInfo.systemUptime
                 var state = try runtime.makeState(context: context, language: language)
-                var hadPartial = false
+                let audioStart = ProcessInfo.processInfo.systemUptime
+                var firstPartial: (computeMs: Double, audioMs: Double)?
                 for start in stride(from: 0, to: samples.count, by: packetSize) {
-                    let text = try runtime.append(Array(samples[start..<min(start + packetSize, samples.count)]), to: &state)
-                    hadPartial = hadPartial || !text.isEmpty
+                    let end = min(start + packetSize, samples.count)
+                    let text = try runtime.append(Array(samples[start..<end]), to: &state)
+                    if firstPartial == nil, !text.isEmpty {
+                        firstPartial = ((ProcessInfo.processInfo.systemUptime - audioStart) * 1_000,
+                                        Double(end) / 16)
+                    }
                 }
+                let finalizationStart = ProcessInfo.processInfo.systemUptime
                 let text = try runtime.finish(&state)
-                return (text, state.tokens, hadPartial)
+                if benchmark {
+                    let endTime = ProcessInfo.processInfo.systemUptime
+                    let warmStartMs = (audioStart - startTime) * 1_000
+                    let finalizationMs = (endTime - finalizationStart) * 1_000
+                    let realTimeFactor = (endTime - audioStart) / (Double(samples.count) / 16_000)
+                    print("GIGAAM_BENCHMARK context_ms=\(context.rawValue) packet_samples=\(packetSize) "
+                          + "state_init_ms=\(warmStartMs) first_partial_compute_ms=\(firstPartial?.computeMs ?? -1) "
+                          + "first_partial_audio_ms=\(firstPartial?.audioMs ?? -1) finalize_ms=\(finalizationMs) "
+                          + "rtf=\(realTimeFactor)")
+                }
+                return (text, state.tokens, firstPartial != nil)
             }
 
             let first = try transcribe(packetSize: 1_600)

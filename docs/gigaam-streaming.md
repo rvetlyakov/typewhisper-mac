@@ -41,7 +41,10 @@ text field setting to see the transcript while dictating.
 The batch model remains available when streaming is disabled, unavailable, or
 the host falls back after a failed streaming session. Restart the development
 app after replacing the exported model assets. The local streaming bundle is
-independent of the existing Hugging Face model cache.
+independent of the existing Hugging Face model cache. Keep a copy of the
+original export outside the app data directory: deleting a downloaded model
+through the host also removes its installed streaming bundle, and the current
+development build cannot download it again automatically.
 
 ## Verification
 
@@ -69,6 +72,14 @@ Manually verify intermediate text, final punctuation, cancellation, short and
 long dictations, switching models and contexts, the disabled-streaming path,
 and both English and Russian. Profile first partial latency and finalization
 latency independently of the model's chunk size.
+
+Set `GIGAAM_BENCHMARK=1` on the real packet-boundary test to record runtime
+initialization, warm state creation, first partial, finalization and the real
+time factor (inference wall time divided by the WAV duration). The reported
+first-partial audio position counts samples fed before the first non-empty
+hypothesis; it is not microphone-to-UI latency. Use an otherwise idle Mac for
+timings and report the model, language and input packet size with the context.
+For live latency, measure microphone capture and text insertion separately.
 
 ## Distribution status
 
