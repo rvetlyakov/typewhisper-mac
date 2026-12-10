@@ -156,38 +156,20 @@ final class GigaAMRuntime: @unchecked Sendable {
     }
 
     private func decodeGreedy(_ encoded: [[Float]], frameCount: Int, decoder: ORTSession, joint: ORTSession) throws -> [Int] {
-        let blank = vocabulary.blankID
-        var hidden = [Float](repeating: 0, count: Self.predictionHiddenSize)
-        var cell = hidden
-        var lastToken = blank
-        // The decoder only depends on the last emitted token, so its output is reused while
-        // the joint network keeps predicting blanks.
-        var prediction: (output: ORTValue, hidden: [Float], cell: [Float])?
-        var tokens: [Int] = []
-        var frame = 0
-        var emittedThisFrame = 0
-
-        while frame < frameCount {
-            if prediction == nil {
-                prediction = try runDecoder(decoder, token: lastToken, hidden: hidden, cell: cell)
-            }
-            let logits = try runJoint(joint, encoded[frame], prediction: prediction!.output)
-            let token = Self.argmax(logits)
-
-            if token != blank {
-                tokens.append(token)
-                lastToken = token
-                hidden = prediction!.hidden
-                cell = prediction!.cell
-                prediction = nil
-                emittedThisFrame += 1
-            }
-            if token == blank || emittedThisFrame == Self.maxTokensPerStep {
-                frame += 1
-                emittedThisFrame = 0
-            }
+        let initial = [Float](repeating: 0, count: Self.predictionHiddenSize)
+        var state = GigaAMGreedyDecoder<ORTValue, (hidden: [Float], cell: [Float])>(
+            blankID: vocabulary.blankID,
+            initialState: (initial, initial),
+            maxTokensPerFrame: Self.maxTokensPerStep
+        )
+        return try state.decode(frameCount: frameCount) { token, state in
+            let (output, hidden, cell) = try self.runDecoder(decoder, token: token, hidden: state.hidden, cell: state.cell)
+            return (output, (hidden, cell))
+        } selectToken: { frame, prediction in
+            let logits = try self.runJoint(joint, encoded[frame], prediction: prediction)
+            guard !logits.isEmpty else { throw GigaAMRuntimeError.missingOutput("joint") }
+            return Self.argmax(logits)
         }
-        return tokens
     }
 
     private func runDecoder(_ decoder: ORTSession, token: Int, hidden: [Float], cell: [Float]) throws -> (ORTValue, [Float], [Float]) {
@@ -227,6 +209,90 @@ final class GigaAMRuntime: @unchecked Sendable {
         for index in values.indices where values[index] > values[best] { best = index }
         return best
     }
+}
+
+/// Greedy RNN-T decoding state for a single utterance. Keep this value between encoder
+/// packets; the prediction network advances only when a non-blank token is emitted.
+/// Prediction and recurrent state are backend-specific, so no tensor copies are required here.
+struct GigaAMGreedyDecoder<Prediction, State> {
+    private let blankID: Int
+    private let maxTokensPerFrame: Int
+    private var lastToken: Int
+    private var state: State
+    private var prediction: (output: Prediction, nextState: State)?
+
+    init(blankID: Int, initialState: State, maxTokensPerFrame: Int) {
+        precondition(maxTokensPerFrame > 0)
+        self.blankID = blankID
+        self.maxTokensPerFrame = maxTokensPerFrame
+        lastToken = blankID
+        state = initialState
+    }
+
+    /// Returns only tokens emitted by these frames. On inference failure the caller discards
+    /// the utterance state rather than retrying a partially consumed packet.
+    mutating func decode(
+        frameCount: Int,
+        predict: (Int, State) throws -> (Prediction, State),
+        selectToken: (Int, Prediction) throws -> Int
+    ) throws -> [Int] {
+        var tokens: [Int] = []
+        for frame in 0..<frameCount {
+            for _ in 0..<maxTokensPerFrame {
+                if prediction == nil {
+                    let (output, nextState) = try predict(lastToken, state)
+                    prediction = (output, nextState)
+                }
+                guard let current = prediction else { preconditionFailure("Missing RNN-T prediction") }
+                let token = try selectToken(frame, current.output)
+                if token == blankID { break }
+                tokens.append(token)
+                lastToken = token
+                state = current.nextState
+                prediction = nil
+            }
+        }
+        return tokens
+    }
+}
+
+/// Buffers mono PCM for a center=false feature extractor. Each returned waveform contains
+/// complete FFT windows; the next packet retains their overlap plus any incomplete hop.
+/// Geometry is supplied by the model export (GigaAM defaults to 400/160 at 16 kHz).
+struct GigaAMStreamingAudioBuffer {
+    let fftSize: Int
+    let hopSize: Int
+    private var pending: [Float] = []
+
+    init(fftSize: Int, hopSize: Int) {
+        precondition(fftSize > 0 && hopSize > 0 && hopSize <= fftSize)
+        self.fftSize = fftSize
+        self.hopSize = hopSize
+    }
+
+    var pendingSampleCount: Int { pending.count }
+
+    mutating func append(_ samples: [Float]) -> [Float] {
+        pending.append(contentsOf: samples)
+        guard pending.count >= fftSize else { return [] }
+        let frames = (pending.count - fftSize) / hopSize + 1
+        let count = (frames - 1) * hopSize + fftSize
+        let waveform = Array(pending.prefix(count))
+        pending.removeFirst(frames * hopSize)
+        return waveform
+    }
+
+    /// The reference GigaAM streaming extractor ignores samples that cannot complete
+    /// another FFT window at end of stream. Encoder feature padding is a separate step.
+    mutating func reset() {
+        pending.removeAll(keepingCapacity: false)
+    }
+}
+
+enum GigaAMStreamingContext: Int, CaseIterable, Sendable {
+    case lowLatency = 160
+    case balanced = 320
+    case extended = 640
 }
 
 /// The files of one GigaAM ONNX export and how its tokens are decoded.
