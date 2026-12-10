@@ -7,8 +7,6 @@ import TypeWhisperPluginSDK
 /// Live inference is serialized by PluginLocalInferenceGate.shared.
 final class GigaAMStreamingRuntime: @unchecked Sendable {
     private static let featureChannels = 64
-    private static let predictionHiddenSize = 320
-    private static let maxTokensPerFrame = 3
 
     private let preprocessor: ORTSession
     private let frontend: ORTSession
@@ -19,6 +17,9 @@ final class GigaAMStreamingRuntime: @unchecked Sendable {
     private let manifest: GigaAMStreamingManifest
     private let dynamicContext: Bool
     private let files: GigaAMModelFiles
+    private let predictionHiddenSize: Int
+    private let predictionLayers: Int
+    private let maxTokensPerFrame: Int
 
     struct State {
         var audio = GigaAMStreamingAudioBuffer(fftSize: 400, hopSize: 160)
@@ -47,6 +48,7 @@ final class GigaAMStreamingRuntime: @unchecked Sendable {
             throw GigaAMRuntimeError.invalidStreamingManifest
         }
         try manifest.validateStates()
+        _ = try manifest.decoderConfiguration()
         return manifest
     }
 
@@ -62,10 +64,23 @@ final class GigaAMStreamingRuntime: @unchecked Sendable {
         }
     }
 
+    static func availableContexts(in directory: URL, files: GigaAMModelFiles) -> [GigaAMStreamingContext] {
+        guard hasModel(in: directory, files: files),
+              let manifest = try? readManifest(in: directory, files: files) else { return [] }
+        if manifest.modelName.hasSuffix("_dynamic") {
+            return GigaAMStreamingContext.allCases
+        }
+        return GigaAMStreamingContext(rawValue: manifest.futureContextMs).map { [$0] } ?? []
+    }
+
     init(directory: URL, files: GigaAMModelFiles, preprocessorURL: URL) throws {
         let manifest = try Self.readManifest(in: directory, files: files)
         self.manifest = manifest
         self.files = files
+        let configuration = try manifest.decoderConfiguration()
+        predictionHiddenSize = configuration.hiddenSize
+        predictionLayers = configuration.layers
+        maxTokensPerFrame = configuration.maxSymbols
         let environment = try ORTEnv(loggingLevel: .warning)
         let options = try ORTSessionOptions()
         func load(_ url: URL) throws -> ORTSession {
@@ -87,8 +102,8 @@ final class GigaAMStreamingRuntime: @unchecked Sendable {
 
     func makeState(context: GigaAMStreamingContext, language: String?) throws -> State {
         let packetFrames = try manifest.melFramesPerPacket(context: context, dynamicContext: dynamicContext)
-        let shape = [1, 1, Self.predictionHiddenSize]
-        let zeros = [Float](repeating: 0, count: Self.predictionHiddenSize)
+        let shape = [predictionLayers, 1, predictionHiddenSize]
+        let zeros = [Float](repeating: 0, count: predictionLayers * predictionHiddenSize)
         return State(
             features: GigaAMStreamingFeatureBuffer(channels: Self.featureChannels, framesPerPacket: packetFrames),
             frontend: GigaAMStreamingCache(prefix: "front", values: try manifest.frontend.states.map(Self.zero)),
@@ -99,7 +114,7 @@ final class GigaAMStreamingRuntime: @unchecked Sendable {
                 blankID: vocabulary.blankID,
                 initialState: (try GigaAMTensor.make(zeros, type: .float, shape: shape),
                                try GigaAMTensor.make(zeros, type: .float, shape: shape)),
-                maxTokensPerFrame: Self.maxTokensPerFrame
+                maxTokensPerFrame: maxTokensPerFrame
             ),
             contextFrames: Int64(Double(context.rawValue) / manifest.frameShiftMs),
             languageVector: files.languageVector(for: language)
@@ -213,10 +228,10 @@ final class GigaAMStreamingRuntime: @unchecked Sendable {
             outputNames: ["dec", "ho", "co"], runOptions: nil
         )
         let values: [Float] = try GigaAMTensor.values(try Self.required("dec", from: outputs))
-        guard values.count == Self.predictionHiddenSize else {
+        guard values.count == predictionHiddenSize else {
             throw GigaAMRuntimeError.unexpectedShape([values.count])
         }
-        let prediction = try GigaAMTensor.make(values, type: .float, shape: [1, Self.predictionHiddenSize, 1])
+        let prediction = try GigaAMTensor.make(values, type: .float, shape: [1, predictionHiddenSize, 1])
         return (prediction, (try Self.required("ho", from: outputs), try Self.required("co", from: outputs)))
     }
 
