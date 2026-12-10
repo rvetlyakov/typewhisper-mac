@@ -161,6 +161,77 @@ final class GigaAMPluginTests: XCTestCase {
         XCTAssertEqual(GigaAMStreamingContext.allCases.map(\.rawValue), [160, 320, 640])
     }
 
+    func testStreamingFeatureBufferPreservesChannelOrderAndPadsOnlyFinalPacket() throws {
+        var buffer = GigaAMStreamingFeatureBuffer(channels: 2, framesPerPacket: 4)
+        XCTAssertTrue(try buffer.append([1, 2, 11, 12], frameCount: 2).isEmpty)
+        let packets = try buffer.append([3, 4, 5, 6, 7, 13, 14, 15, 16, 17], frameCount: 5)
+        XCTAssertEqual(packets.count, 1)
+        XCTAssertEqual(packets.first?.values, [1, 2, 3, 4, 11, 12, 13, 14])
+        XCTAssertEqual(packets.first?.validFrames, 4)
+        let tail = try XCTUnwrap(buffer.finish())
+        XCTAssertEqual(tail.values, [5, 6, 7, 0, 15, 16, 17, 0])
+        XCTAssertEqual(tail.validFrames, 3)
+        XCTAssertEqual(tail.paddedFrames, 4)
+        XCTAssertNil(buffer.finish())
+    }
+
+    func testStreamingFeatureBufferEmitsEveryCompletePacket() throws {
+        var buffer = GigaAMStreamingFeatureBuffer(channels: 2, framesPerPacket: 2)
+        let packets = try buffer.append([1, 2, 3, 4, 5, 11, 12, 13, 14, 15], frameCount: 5)
+        XCTAssertEqual(packets.map(\.values), [[1, 2, 11, 12], [3, 4, 13, 14]])
+        XCTAssertEqual(buffer.finish()?.values, [5, 0, 15, 0])
+    }
+
+    func testStreamingFeatureBufferRejectsInvalidShapeWithoutConsumingAudio() throws {
+        var buffer = GigaAMStreamingFeatureBuffer(channels: 2, framesPerPacket: 2)
+        XCTAssertTrue(try buffer.append([1, 11], frameCount: 1).isEmpty)
+        XCTAssertThrowsError(try buffer.append([2], frameCount: 1))
+        XCTAssertThrowsError(try buffer.append([], frameCount: -1))
+        XCTAssertThrowsError(try buffer.append([], frameCount: Int.max))
+        let packets = try buffer.append([2, 12], frameCount: 1)
+        XCTAssertEqual(packets.first?.values, [1, 2, 11, 12])
+        XCTAssertNil(buffer.finish())
+    }
+
+    func testStreamingManifestUsesExportedFrameGeometry() throws {
+        let manifest = try Self.streamingManifest()
+        try manifest.validateStates()
+        XCTAssertEqual(try manifest.melFramesPerPacket(context: .balanced, dynamicContext: false), 32)
+        XCTAssertThrowsError(try manifest.melFramesPerPacket(context: .lowLatency, dynamicContext: false))
+        XCTAssertEqual(try GigaAMStreamingContext.allCases.map {
+            try manifest.melFramesPerPacket(context: $0, dynamicContext: true)
+        }, [16, 32, 64])
+    }
+
+    func testStreamingManifestRejectsInvalidStateShapesAndGraphPaths() throws {
+        for shape in ["[-1, 4]", "[9223372036854775807, 2]", "[67108865]"] {
+            let manifest = try Self.streamingManifest(shape: shape)
+            XCTAssertThrowsError(try manifest.validateStates())
+        }
+        let unsafe = try Self.streamingManifest(frontend: "../outside.onnx")
+        XCTAssertThrowsError(try unsafe.validateStates())
+        let badGeometry = try Self.streamingManifest(frameShift: 25)
+        XCTAssertThrowsError(try badGeometry.melFramesPerPacket(context: .balanced, dynamicContext: false))
+    }
+
+    private static func streamingManifest(
+        shape: String = "[1, 4, 8]", frontend: String = "v4_rnnt_320ms_stream_frontend.onnx", frameShift: Int = 40
+    ) throws -> GigaAMStreamingManifest {
+        let json = """
+        {
+          "model_name": "v4_rnnt_320ms",
+          "future_context_ms": 320,
+          "subsampling_factor": 4,
+          "frame_shift_ms": \(frameShift),
+          "encoder_dim": 512,
+          "frontend": {"file": "\(frontend)", "states": [{"shape": [1, 4], "dtype": "int64"}]},
+          "step": {"file": "v4_rnnt_320ms_stream_step.onnx"},
+          "states": [{"shape": \(shape), "dtype": "float32"}]
+        }
+        """
+        return try JSONDecoder().decode(GigaAMStreamingManifest.self, from: Data(json.utf8))
+    }
+
     func testChunkAfterMidSentenceCutStartsLowercase() {
         let progress = GigaAMTranscriptProgress()
         XCTAssertEqual(progress.continuing("Спустя десять лет"), "Спустя десять лет")
