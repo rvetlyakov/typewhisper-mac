@@ -459,6 +459,8 @@ final class StreamingHandlerTests: XCTestCase {
 
     private actor MockLiveSession: LiveTranscriptionSession {
         private var appendedChunkSizes: [Int] = []
+        private var acceptedSamples: [Float] = []
+        private var checkCancellationAfterBlockedAppend = false
         private var onProgress: (@Sendable (String) -> Bool)?
         private var progressUpdates: [String] = []
         private var progressStopsAfterUpdates = false
@@ -499,7 +501,8 @@ final class StreamingHandlerTests: XCTestCase {
             appendsBeforeError = successfulAppends
         }
 
-        func prepareToBlockNextAppend() {
+        func prepareToBlockNextAppend(checkCancellation: Bool = false) {
+            checkCancellationAfterBlockedAppend = checkCancellation
             shouldBlockNextAppend = true
             appendWasReleased = false
         }
@@ -540,12 +543,14 @@ final class StreamingHandlerTests: XCTestCase {
                     }
                 }
                 appendIsBlocked = false
+                if checkCancellationAfterBlockedAppend { try Task.checkCancellation() }
                 if let blockedAppendError {
                     self.blockedAppendError = nil
                     throw blockedAppendError
                 }
             }
 
+            acceptedSamples.append(contentsOf: samples)
             let progressText: String
             if progressUpdates.isEmpty {
                 guard !progressStopsAfterUpdates else { return }
@@ -569,6 +574,8 @@ final class StreamingHandlerTests: XCTestCase {
                 cancelObservedDuringAppend = true
             }
         }
+
+        func recordedSamples() -> [Float] { acceptedSamples }
 
         func recordedChunks() -> [Int] {
             appendedChunkSizes
@@ -1644,6 +1651,225 @@ final class StreamingHandlerTests: XCTestCase {
         XCTAssertEqual(finalSnapshot.callCount, 2)
         XCTAssertEqual(finalSnapshot.maxConcurrentTranscriptions, 1)
         XCTAssertEqual(finalSnapshot.prompts, ["Preview Terms", "Final Terms"])
+    }
+
+    func testFinishPreservesInFlightCancellationAwareAppendAndTail() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+        let plugin = MockLivePlugin()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+        PluginManager.shared.loadedPlugins = [LoadedPlugin(
+            manifest: PluginManifest(id: MockLivePlugin.pluginId, name: MockLivePlugin.pluginName,
+                                     version: "1.0.0", principalClass: "MockLivePlugin"),
+            instance: plugin, bundle: Bundle.main, sourceURL: appSupportDirectory, isEnabled: true
+        )]
+        let modelManager = ModelManagerService()
+        modelManager.selectProvider(plugin.providerId)
+        let first = Array(repeating: Float(0.25), count: 1600)
+        let tail = Array(repeating: Float(0.5), count: 800)
+        let handler = StreamingHandler(
+            modelManager: modelManager, bufferProvider: { [] }, recentBufferProvider: { _ in [] },
+            bufferDeltaProvider: { offset in offset == 0 ? (first, first.count) : ([], offset) },
+            bufferedDurationProvider: { 0.15 }
+        )
+        defer { handler.stop() }
+        await plugin.session.prepareToBlockNextAppend(checkCancellation: true)
+        handler.start(streamPrompt: "", engineOverrideId: plugin.providerId, selectedProviderId: plugin.providerId,
+                      languageSelection: .exact("en"), task: .transcribe, cloudModelOverride: nil,
+                      allowLiveTranscription: true, stateCheck: { true })
+        for _ in 0..<100 {
+            if await plugin.session.isAppendBlocked() { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let blocked = await plugin.session.isAppendBlocked()
+        XCTAssertTrue(blocked)
+        guard blocked else { return }
+        let finishTask = Task { @MainActor in await handler.finish(finalSamples: first + tail) }
+        try await Task.sleep(for: .milliseconds(50))
+        await plugin.session.releaseBlockedAppend()
+        let outcome = await finishTask.value
+        guard case .finished = outcome else { return XCTFail("Expected a successful live finish") }
+        let accepted = await plugin.session.recordedSamples()
+        XCTAssertEqual(accepted, first + tail)
+        let cancellation = await plugin.session.cancellationSnapshot()
+        XCTAssertEqual(cancellation.callCount, 0)
+    }
+
+    func testCancellingFinishCancelsInFlightAppend() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+        let plugin = MockLivePlugin()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+        PluginManager.shared.loadedPlugins = [LoadedPlugin(
+            manifest: PluginManifest(id: MockLivePlugin.pluginId, name: MockLivePlugin.pluginName,
+                                     version: "1.0.0", principalClass: "MockLivePlugin"),
+            instance: plugin, bundle: Bundle.main, sourceURL: appSupportDirectory, isEnabled: true
+        )]
+        let modelManager = ModelManagerService()
+        modelManager.selectProvider(plugin.providerId)
+        let first = Array(repeating: Float(0.25), count: 1600)
+        let tail = Array(repeating: Float(0.5), count: 800)
+        let handler = StreamingHandler(
+            modelManager: modelManager, bufferProvider: { [] }, recentBufferProvider: { _ in [] },
+            bufferDeltaProvider: { offset in offset == 0 ? (first, first.count) : ([], offset) },
+            bufferedDurationProvider: { 0.15 }
+        )
+        defer { handler.stop() }
+        await plugin.session.prepareToBlockNextAppend(checkCancellation: true)
+        handler.start(streamPrompt: "", engineOverrideId: plugin.providerId, selectedProviderId: plugin.providerId,
+                      languageSelection: .exact("en"), task: .transcribe, cloudModelOverride: nil,
+                      allowLiveTranscription: true, stateCheck: { true })
+        for _ in 0..<100 {
+            if await plugin.session.isAppendBlocked() { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let blocked = await plugin.session.isAppendBlocked()
+        XCTAssertTrue(blocked)
+        guard blocked else { return }
+        let finishTask = Task { @MainActor in await handler.finish(finalSamples: first + tail) }
+        try await Task.sleep(for: .milliseconds(50))
+        finishTask.cancel()
+        await plugin.session.releaseBlockedAppend()
+        let outcome = await finishTask.value
+        guard case .failed = outcome else { return XCTFail("Expected cancellation to fail the live finish") }
+        let accepted = await plugin.session.recordedSamples()
+        XCTAssertTrue(accepted.isEmpty)
+        let cancellation = await plugin.session.cancellationSnapshot()
+        XCTAssertEqual(cancellation.callCount, 1)
+    }
+
+    func testAlreadyCancelledFinishClosesLiveSession() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+        let plugin = MockLivePlugin()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+        PluginManager.shared.loadedPlugins = [LoadedPlugin(
+            manifest: PluginManifest(id: MockLivePlugin.pluginId, name: MockLivePlugin.pluginName,
+                                     version: "1.0.0", principalClass: "MockLivePlugin"),
+            instance: plugin, bundle: Bundle.main, sourceURL: appSupportDirectory, isEnabled: true
+        )]
+        let manager = ModelManagerService()
+        manager.selectProvider(plugin.providerId)
+        let handler = StreamingHandler(modelManager: manager, bufferProvider: { [] }, recentBufferProvider: { _ in [] },
+                                       bufferDeltaProvider: { offset in ([], offset) }, bufferedDurationProvider: { 0.1 })
+        defer { handler.stop() }
+        handler.start(streamPrompt: "", engineOverrideId: plugin.providerId, selectedProviderId: plugin.providerId,
+                      languageSelection: .exact("en"), task: .transcribe, cloudModelOverride: nil,
+                      allowLiveTranscription: true, stateCheck: { true })
+        for _ in 0..<100 {
+            if handler.hasActiveLiveTranscriptionSession { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(handler.hasActiveLiveTranscriptionSession)
+        let task = Task { @MainActor in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await handler.finish()
+        }
+        _ = await task.value
+        let cancellation = await plugin.session.cancellationSnapshot()
+        XCTAssertEqual(cancellation.callCount, 1)
+        XCTAssertFalse(handler.hasActiveLiveTranscriptionSession)
+    }
+
+    func testStopDuringFinishWaitsForAppendBeforeRestarting() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+        let plugin = MockLivePlugin()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+        PluginManager.shared.loadedPlugins = [LoadedPlugin(
+            manifest: PluginManifest(id: MockLivePlugin.pluginId, name: MockLivePlugin.pluginName,
+                                     version: "1.0.0", principalClass: "MockLivePlugin"),
+            instance: plugin, bundle: Bundle.main, sourceURL: appSupportDirectory, isEnabled: true
+        )]
+        let modelManager = ModelManagerService()
+        modelManager.selectProvider(plugin.providerId)
+        let handler = StreamingHandler(
+            modelManager: modelManager, bufferProvider: { [] }, recentBufferProvider: { _ in [] },
+            bufferDeltaProvider: { offset in offset == 0 ? (Array(repeating: 0.25, count: 1600), 1600) : ([], offset) },
+            bufferedDurationProvider: { 0.1 }
+        )
+        defer { handler.stop() }
+        await plugin.session.prepareToBlockNextAppend()
+        func start() {
+            handler.start(streamPrompt: "", engineOverrideId: plugin.providerId, selectedProviderId: plugin.providerId,
+                          languageSelection: .exact("en"), task: .transcribe, cloudModelOverride: nil,
+                          allowLiveTranscription: true, stateCheck: { true })
+        }
+        start()
+        for _ in 0..<100 {
+            if await plugin.session.isAppendBlocked() { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let blocked = await plugin.session.isAppendBlocked()
+        XCTAssertTrue(blocked)
+        guard blocked else { return }
+        let finishTask = Task { @MainActor in await handler.finish() }
+        try await Task.sleep(for: .milliseconds(50))
+        handler.stop()
+        start()
+        try await Task.sleep(for: .milliseconds(100))
+        let duringAppend = await plugin.session.cancellationSnapshot()
+        XCTAssertEqual(duringAppend.callCount, 0)
+        XCTAssertEqual(plugin.liveSessionCreateCount, 1)
+        await plugin.session.releaseBlockedAppend()
+        _ = await finishTask.value
+        for _ in 0..<100 {
+            if plugin.liveSessionCreateCount == 2 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let cancellation = await plugin.session.cancellationSnapshot()
+        XCTAssertFalse(cancellation.observedDuringAppend)
+        XCTAssertEqual(plugin.liveSessionCreateCount, 2)
+        XCTAssertTrue(handler.hasActiveLiveTranscriptionSession)
+    }
+
+    func testStopDuringFinishTailWaitsBeforeRestarting() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(appSupportDirectory) }
+        let plugin = MockLivePlugin()
+        PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
+        PluginManager.shared.loadedPlugins = [LoadedPlugin(
+            manifest: PluginManifest(id: MockLivePlugin.pluginId, name: MockLivePlugin.pluginName,
+                                     version: "1.0.0", principalClass: "MockLivePlugin"),
+            instance: plugin, bundle: Bundle.main, sourceURL: appSupportDirectory, isEnabled: true
+        )]
+        let manager = ModelManagerService()
+        manager.selectProvider(plugin.providerId)
+        let handler = StreamingHandler(modelManager: manager, bufferProvider: { [] }, recentBufferProvider: { _ in [] },
+                                       bufferDeltaProvider: { offset in ([], offset) }, bufferedDurationProvider: { 0.1 })
+        defer { handler.stop() }
+        func start() {
+            handler.start(streamPrompt: "", engineOverrideId: plugin.providerId, selectedProviderId: plugin.providerId,
+                          languageSelection: .exact("en"), task: .transcribe, cloudModelOverride: nil,
+                          allowLiveTranscription: true, stateCheck: { true })
+        }
+        start()
+        for _ in 0..<100 {
+            if handler.hasActiveLiveTranscriptionSession { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(handler.hasActiveLiveTranscriptionSession)
+        await plugin.session.prepareToBlockNextAppend()
+        let finishTask = Task { @MainActor in await handler.finish(finalSamples: Array(repeating: 0.25, count: 1600)) }
+        for _ in 0..<100 {
+            if await plugin.session.isAppendBlocked() { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let blocked = await plugin.session.isAppendBlocked()
+        XCTAssertTrue(blocked)
+        guard blocked else { return }
+        handler.stop()
+        start()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(plugin.liveSessionCreateCount, 1)
+        await plugin.session.releaseBlockedAppend()
+        _ = await finishTask.value
+        for _ in 0..<100 {
+            if plugin.liveSessionCreateCount == 2 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(plugin.liveSessionCreateCount, 2)
+        XCTAssertTrue(handler.hasActiveLiveTranscriptionSession)
     }
 
     func testStopWaitsForInFlightLiveAppendBeforeCancellingAndRestarting() async throws {

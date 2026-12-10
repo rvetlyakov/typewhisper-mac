@@ -39,8 +39,6 @@ final class StreamingHandler: @unchecked Sendable {
         var sessionGeneration: UInt64 = 0
     }
 
-    private static let liveSessionPollInterval: Duration = .milliseconds(350)
-    private static let fallbackPollInterval: Duration = .seconds(3)
     private static let fallbackPreviewWindowDuration: TimeInterval = 10
     private static let livePreviewSampleRate: Double = 16_000
     private static let livePreviewSustainedSilenceDuration: TimeInterval = 1.4
@@ -89,7 +87,10 @@ final class StreamingHandler: @unchecked Sendable {
     }
 
     private var streamingTask: Task<Void, Never>?
+    private var streamingFinishRequested: OSAllocatedUnfairLock<Bool>?
     @MainActor private var pendingStreamingStopTask: Task<Void, Never>?
+    @MainActor private var finalizationTask: Task<FinishOutcome, Never>?
+    @MainActor private var finalizationGeneration: UInt64 = 0
     @MainActor private var streamingStopGeneration: UInt64 = 0
     private let progressText = OSAllocatedUnfairLock(initialState: "")
     private let sharedState = OSAllocatedUnfairLock(initialState: SharedState())
@@ -164,6 +165,8 @@ final class StreamingHandler: @unchecked Sendable {
         onStreamingStateChange?(true)
 
         let requestsSpeakerLabels = self.requestsSpeakerLabels
+        let finishRequested = OSAllocatedUnfairLock(initialState: false)
+        streamingFinishRequested = finishRequested
         streamingTask = Task { [weak self] in
             await PluginSpeakerLabels.$areRequested.withValue(requestsSpeakerLabels) {
                 await pendingStopTask?.value
@@ -199,7 +202,7 @@ final class StreamingHandler: @unchecked Sendable {
                 ) {
                     logger.info("Live transcript preview using live session providerId=\(handle.providerId, privacy: .public)")
                     self.sharedState.withLock { $0.liveSessionHandle = handle }
-                    await self.runLiveSessionLoop(sessionGeneration: sessionGeneration, stateCheck: stateCheck)
+                    await self.runLiveSessionLoop(sessionGeneration: sessionGeneration, finishRequested: finishRequested, stateCheck: stateCheck)
                     return
                 }
 
@@ -232,6 +235,7 @@ final class StreamingHandler: @unchecked Sendable {
                     task: task,
                     cloudModelOverride: cloudModelOverride,
                     normalizeNumbers: normalizeNumbers,
+                    finishRequested: finishRequested,
                     stateCheck: stateCheck
                 )
             }
@@ -240,16 +244,46 @@ final class StreamingHandler: @unchecked Sendable {
 
     @MainActor
     func finish(finalSamples: [Float]? = nil) async -> FinishOutcome {
+        finalizationGeneration &+= 1
+        let generation = finalizationGeneration
+        let previewTask = streamingTask
+        let sessionGeneration = sharedState.withLock { $0.sessionGeneration }
+        let task = Task { @MainActor in
+            await self.performFinish(finalSamples: finalSamples, previewTask: previewTask, generation: sessionGeneration)
+        }
+        finalizationTask = task
+        let outcome = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            previewTask?.cancel()
+            task.cancel()
+        }
+        if finalizationGeneration == generation { finalizationTask = nil }
+        return outcome
+    }
+
+    @MainActor
+    private func performFinish(
+        finalSamples: [Float]?, previewTask: Task<Void, Never>?, generation: UInt64
+    ) async -> FinishOutcome {
+        guard sharedState.withLock({ $0.sessionGeneration == generation }) else { return .noLiveSession }
         let finishStart = CFAbsoluteTimeGetCurrent()
         func elapsedMs() -> String { String(format: "%.0f", (CFAbsoluteTimeGetCurrent() - finishStart) * 1000) }
 
-        let previewTask = streamingTask
-        streamingTask = nil
-        previewTask?.cancel()
+        if sharedState.withLock({ $0.liveSessionHandle != nil }) {
+            streamingFinishRequested?.withLock { $0 = true }
+        } else {
+            // Fallback previews and session creation retain their cancellable behavior.
+            previewTask?.cancel()
+        }
         if let previewTask {
             await previewTask.value
             logger.info("Finish timing: preview task stopped elapsedMs=\(elapsedMs(), privacy: .public)")
         }
+        // stop() or a new recording can run while the in-flight operation finishes.
+        guard sharedState.withLock({ $0.sessionGeneration == generation }) else { return .noLiveSession }
+        streamingTask = nil
+        streamingFinishRequested = nil
 
         guard let handle = claimLiveSessionHandleForFinish() else {
             clearStreamingState(notifyStreamingStopped: true)
@@ -261,6 +295,7 @@ final class StreamingHandler: @unchecked Sendable {
         if sharedState.withLock({ $0.liveSessionAppendFailed }) {
             logger.info("Live session lost audio during recording, transcribing the full recording")
             await modelManager.cancelLiveTranscriptionSession(handle)
+            guard sharedState.withLock({ $0.sessionGeneration == generation }) else { return .noLiveSession }
             clearStreamingState(notifyStreamingStopped: true)
             return .failed
         }
@@ -276,6 +311,7 @@ final class StreamingHandler: @unchecked Sendable {
                 try await appendToLiveSession(delta.samples, handle: handle, sessionGeneration: sessionGeneration)
                 logger.info("Finish timing: tail appendAudio done elapsedMs=\(elapsedMs(), privacy: .public) tailSamples=\(delta.samples.count, privacy: .public)")
             }
+            try Task.checkCancellation()
             let result = try await modelManager.finishLiveTranscriptionSession(
                 handle,
                 bufferedDuration: bufferedDurationProvider(),
@@ -284,6 +320,8 @@ final class StreamingHandler: @unchecked Sendable {
                 task: task,
                 normalizeNumbers: normalizeNumbers
             )
+            try Task.checkCancellation()
+            guard sharedState.withLock({ $0.sessionGeneration == generation }) else { return .noLiveSession }
             logger.info("Finish timing: live session finalized elapsedMs=\(elapsedMs(), privacy: .public) resultTextLength=\(result.text.count, privacy: .public)")
             // A session that stays connected but stops transcribing finishes normally
             // with the text from before it stopped. The stabilized preview accumulates
@@ -318,6 +356,7 @@ final class StreamingHandler: @unchecked Sendable {
             // The tail or the provider's final words may be missing from the preview.
             logger.warning("Finalizing live transcription failed, transcribing the full recording: \(error.localizedDescription, privacy: .public) [flushedTailSamples=\(String(describing: delta.samples.count), privacy: .public), elapsedMs=\(elapsedMs(), privacy: .public)]")
             await modelManager.cancelLiveTranscriptionSession(handle)
+            guard sharedState.withLock({ $0.sessionGeneration == generation }) else { return .noLiveSession }
             clearStreamingState(notifyStreamingStopped: true)
             return .failed
         }
@@ -398,7 +437,12 @@ final class StreamingHandler: @unchecked Sendable {
     func stop() -> Task<Void, Never>? {
         let previewTask = streamingTask
         streamingTask = nil
+        streamingFinishRequested = nil
         previewTask?.cancel()
+        let finishingTask = finalizationTask
+        finalizationTask = nil
+        finalizationGeneration &+= 1
+        finishingTask?.cancel()
 
         let claimedHandle = sharedState.withLock { state in
             let handle = state.liveSessionHandle
@@ -408,13 +452,14 @@ final class StreamingHandler: @unchecked Sendable {
         let previousStopTask = pendingStreamingStopTask
         let stopTask: Task<Void, Never>?
 
-        if previewTask != nil || claimedHandle != nil {
+        if previewTask != nil || finishingTask != nil || claimedHandle != nil {
             streamingStopGeneration &+= 1
             let generation = streamingStopGeneration
             let modelManager = self.modelManager
             stopTask = Task { @MainActor [weak self] in
                 await previousStopTask?.value
                 await previewTask?.value
+                _ = await finishingTask?.value
 
                 let handle = claimedHandle ?? self?.claimLiveSessionHandleForFinish()
                 if let handle {
@@ -443,10 +488,13 @@ final class StreamingHandler: @unchecked Sendable {
 
     private func runLiveSessionLoop(
         sessionGeneration: UInt64,
+        finishRequested: OSAllocatedUnfairLock<Bool>,
         stateCheck: @escaping @MainActor @Sendable () -> Bool
     ) async {
-        while !Task.isCancelled {
+        while !Task.isCancelled && !finishRequested.withLock({ $0 }) {
             guard await stateCheck() else { break }
+            guard !Task.isCancelled, !finishRequested.withLock({ $0 }),
+                  sharedState.withLock({ $0.sessionGeneration == sessionGeneration }) else { break }
             let delta = nextBufferDelta()
 
             if !delta.samples.isEmpty,
@@ -463,7 +511,7 @@ final class StreamingHandler: @unchecked Sendable {
                 }
             }
 
-            try? await Task.sleep(for: Self.liveSessionPollInterval)
+            await Self.waitForNextPoll(steps: 7, finishRequested: finishRequested)
         }
     }
 
@@ -475,11 +523,12 @@ final class StreamingHandler: @unchecked Sendable {
         task: TranscriptionTask,
         cloudModelOverride: String?,
         normalizeNumbers: Bool?,
+        finishRequested: OSAllocatedUnfairLock<Bool>,
         stateCheck: @escaping @MainActor @Sendable () -> Bool
     ) async {
-        try? await Task.sleep(for: Self.fallbackPollInterval)
+        await Self.waitForNextPoll(steps: 60, finishRequested: finishRequested)
 
-        while !Task.isCancelled {
+        while !Task.isCancelled && !finishRequested.withLock({ $0 }) {
             guard await stateCheck() else { break }
             let buffer = recentBufferProvider(Self.fallbackPreviewWindowDuration)
             let bufferDuration = Double(buffer.count) / 16000.0
@@ -510,7 +559,15 @@ final class StreamingHandler: @unchecked Sendable {
                 }
             }
 
-            try? await Task.sleep(for: Self.fallbackPollInterval)
+            await Self.waitForNextPoll(steps: 60, finishRequested: finishRequested)
+        }
+    }
+
+    /// Wake promptly for finish without cancelling an in-flight provider operation.
+    private static func waitForNextPoll(steps: Int, finishRequested: OSAllocatedUnfairLock<Bool>) async {
+        for _ in 0..<steps {
+            guard !Task.isCancelled, !finishRequested.withLock({ $0 }) else { return }
+            try? await Task.sleep(for: .milliseconds(50))
         }
     }
 

@@ -1,12 +1,32 @@
 import XCTest
 import TypeWhisperPluginSDK
 #if SWIFT_PACKAGE
+@_spi(Testing) import TypeWhisperPluginSDKTesting
 @testable import GigaAMPlugin
 #else
 @testable import TypeWhisper
 #endif
 
 final class GigaAMPluginTests: XCTestCase {
+    #if SWIFT_PACKAGE
+    func testDeletingModelAlsoRemovesOnlyItsStreamingBundle() async throws {
+        let host = try PluginTestHostServices(shouldRestoreLoadedModelsPassively: false)
+        let plugin = GigaAMPlugin()
+        plugin.activate(host: host)
+        defer { plugin.deactivate() }
+        let streaming = host.pluginDataDirectory.appendingPathComponent("models/streaming")
+        let target = streaming.appendingPathComponent("v4_rnnt")
+        let other = streaming.appendingPathComponent("multilingual_v2_rnnt")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        try Data("v4".utf8).write(to: target.appendingPathComponent("sentinel"))
+        try Data("multilingual".utf8).write(to: other.appendingPathComponent("sentinel"))
+        try await plugin.deleteDownloadedModel("gigaam-v4-rnnt")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: other.appendingPathComponent("sentinel").path))
+    }
+    #endif
+
     func testSupportedLanguagesFollowModelSelection() {
         let plugin = GigaAMPlugin()
         XCTAssertEqual(plugin.providerId, "gigaam")
@@ -250,6 +270,21 @@ final class GigaAMPluginTests: XCTestCase {
         }
         """
         return try JSONDecoder().decode(GigaAMStreamingManifest.self, from: Data(json.utf8))
+    }
+
+    func testStreamingAssetsAcceptMultilingualExternalTensorInventory() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var inventory: [String: Int64] = [:]
+        for index in 0..<537 {
+            let name = "tensor-\(index).data"
+            try Data([1]).write(to: directory.appendingPathComponent(name))
+            inventory[name] = 1
+        }
+        XCTAssertTrue(GigaAMStreamingAssets.hasFiles(in: directory, required: ["tensor-0.data"], inventory: inventory))
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("tensor-536.data"))
+        XCTAssertFalse(GigaAMStreamingAssets.hasFiles(in: directory, required: ["tensor-0.data"], inventory: inventory))
     }
 
     func testStreamingAssetsRequireCompleteExternalWeights() throws {

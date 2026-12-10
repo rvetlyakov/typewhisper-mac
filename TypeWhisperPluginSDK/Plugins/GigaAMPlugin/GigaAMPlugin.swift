@@ -145,6 +145,10 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
             }
 
             try deleteModelFiles(modelDef)
+            if let directory = streamingDirectory(for: modelDef.files),
+               FileManager.default.fileExists(atPath: directory.path) {
+                try FileManager.default.removeItem(at: directory)
+            }
             host?.notifyCapabilitiesChanged()
         }
     }
