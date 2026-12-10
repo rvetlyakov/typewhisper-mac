@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleExecutable</key><string>VoiceInputMethod</string>
+    <key>CFBundleIdentifier</key><string>com.typewhisper.mac.dev.voice-probe</string>
+    <key>CFBundleName</key><string>TypeWhisper Voice Probe</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>0.1</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSBackgroundOnly</key><true/>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>TISInputSourceID</key><string>com.typewhisper.mac.dev.voice-probe</string>
+    <key>TISIntendedLanguage</key><string>en</string>
+    <key>tsInputMethodCharacterRepertoireKey</key>
+    <array><string>Latn</string></array>
+    <key>InputMethodConnectionName</key><string>TypeWhisperVoiceProbe_Connection</string>
+    <key>InputMethodServerControllerClass</key><string>TypeWhisperVoiceProbeController</string>
+</dict>
+</plist>
