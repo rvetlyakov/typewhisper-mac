@@ -61,11 +61,7 @@ final class GigaAMStreamingRuntime: @unchecked Sendable {
         let filenames = [manifest.frontend.file, manifest.step.file,
                          "\(manifest.modelName)_e2e_decoder.onnx", "\(manifest.modelName)_e2e_joint.onnx",
                          "\(manifest.modelName)_e2e_vocab.txt"]
-        return filenames.allSatisfy {
-            let url = directory.appendingPathComponent($0)
-            let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-            return values?.isRegularFile == true && (values?.fileSize ?? 0) > 0
-        }
+        return GigaAMStreamingAssets.hasFiles(in: directory, required: filenames, inventory: manifest.artifactSizes)
     }
 
     static func availableContexts(in directory: URL, files: GigaAMModelFiles) -> [GigaAMStreamingContext] {
@@ -79,6 +75,9 @@ final class GigaAMStreamingRuntime: @unchecked Sendable {
 
     init(directory: URL, files: GigaAMModelFiles, preprocessorURL: URL) throws {
         let manifest = try Self.readManifest(in: directory, files: files)
+        guard Self.hasModelFiles(in: directory, manifest: manifest) else {
+            throw GigaAMRuntimeError.invalidStreamingManifest
+        }
         self.manifest = manifest
         self.files = files
         let configuration = try manifest.decoderConfiguration()
