@@ -35,8 +35,23 @@ trusted sources.
 Build and run the Debug app. Install/load the corresponding existing batch
 model through GigaAM settings. With a compatible streaming bundle present, the
 settings show Streaming transcription and the available contexts (160, 320 and
-640 ms for a dynamic export). Enable the existing live transcript in the active
-text field setting to see the transcript while dictating.
+640 ms for a dynamic export).
+
+**Streaming recognition and writing into another app are separate settings.**
+With GigaAM streaming on, the host can recognize speech while recording and
+reuse the live result even if the target field receives text only on stop. To
+test text arriving in the field itself, use the direct-distribution Debug app,
+grant it Microphone and Accessibility permissions, then turn on **Show live
+transcript in the active text field** in Advanced settings. That setting is off
+by default. Place the caret in a blank TextEdit document and keep recording
+until a partial appears; seeing the final insertion alone does not pass.
+
+Live field insertion requires a focused Accessibility text element whose
+selection and edits the host can verify. Terminals and Electron apps are
+excluded; many web fields do not meet that contract either. For these fields,
+test the live indicator separately and verify a single final insertion instead
+of treating it as proof of in-field updates. The App Store edition does not have
+the cross-app live-field toggle.
 
 The batch model remains available when streaming is disabled, unavailable, or
 the host falls back after a failed streaming session. Restart the development
