@@ -215,21 +215,101 @@ final class GigaAMPluginTests: XCTestCase {
     }
 
     private static func streamingManifest(
-        shape: String = "[1, 4, 8]", frontend: String = "v4_rnnt_320ms_stream_frontend.onnx", frameShift: Int = 40
+        shape: String = "[1, 4, 8]", frontend: String = "v4_rnnt_320ms_stream_frontend.onnx", frameShift: Int = 40,
+        batched: Bool = false, extraFields: String = ""
     ) throws -> GigaAMStreamingManifest {
         let json = """
         {
           "model_name": "v4_rnnt_320ms",
           "future_context_ms": 320,
+          "batched": \(batched),
           "subsampling_factor": 4,
           "frame_shift_ms": \(frameShift),
           "encoder_dim": 512,
           "frontend": {"file": "\(frontend)", "states": [{"shape": [1, 4], "dtype": "int64"}]},
           "step": {"file": "v4_rnnt_320ms_stream_step.onnx"},
-          "states": [{"shape": \(shape), "dtype": "float32"}]
+          "states": [{"shape": \(shape), "dtype": "float32"}]\(extraFields)
         }
         """
         return try JSONDecoder().decode(GigaAMStreamingManifest.self, from: Data(json.utf8))
+    }
+
+    func testStreamingCacheRequiresAllNextStateOutputsBeforeUpdating() throws {
+        var cache = GigaAMStreamingCache(prefix: "front", values: [10, 20])
+        XCTAssertEqual(cache.inputs, ["front_0": 10, "front_1": 20])
+        XCTAssertEqual(cache.outputNames, ["next_front_0", "next_front_1"])
+        XCTAssertThrowsError(try cache.advance(outputs: ["next_front_0": 11]))
+        XCTAssertEqual(cache.inputs, ["front_0": 10, "front_1": 20])
+        try cache.advance(outputs: ["next_front_0": 11, "next_front_1": 21, "unrelated": 99])
+        XCTAssertEqual(cache.inputs, ["front_0": 11, "front_1": 21])
+    }
+
+    func testStreamingManifestRejectsBatchedAndCTCExports() throws {
+        let batched = try Self.streamingManifest(batched: true)
+        XCTAssertThrowsError(try batched.validateStates())
+        let ctc = try Self.streamingManifest(extraFields: """
+        , "ctc_labels": ["raw", "e2e"]
+        """)
+        XCTAssertThrowsError(try ctc.validateStates())
+    }
+
+    func testStreamingManifestUsesCheckpointDecoderParameters() throws {
+        let manifest = try Self.streamingManifest(extraFields: """
+        , "prediction_hidden_size": 384, "prediction_layers": 2, "max_symbols_per_step": 10
+        """)
+        let config = try manifest.decoderConfiguration()
+        XCTAssertEqual(config.hiddenSize, 384)
+        XCTAssertEqual(config.layers, 2)
+        XCTAssertEqual(config.maxSymbols, 10)
+        XCTAssertThrowsError(try Self.streamingManifest().decoderConfiguration())
+        let malformed = try Self.streamingManifest(extraFields: """
+        , "prediction_hidden_size": 384, "prediction_layers": 0, "max_symbols_per_step": 10
+        """)
+        XCTAssertThrowsError(try malformed.decoderConfiguration())
+    }
+
+    func testStreamingIsNotAdvertisedWithoutInstalledModelAssets() {
+        let plugin = GigaAMPlugin()
+        for model in plugin.availableModels {
+            plugin.selectModel(model.id)
+            XCTAssertFalse(plugin.supportsStreaming)
+            XCTAssertNil(plugin.liveTranscriptionPlugin(forModelId: model.id))
+        }
+    }
+
+    /// The real streaming model is opt-in. Unlike a mock graph, this checks the actual
+    /// frontend, Zapformer caches, RNN-T graphs and the bundled feature extractor.
+    func testRealStreamingModelIsIndependentOfAudioPacketBoundaries() throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let directory = environment["GIGAAM_STREAMING_MODEL_DIR"],
+              let audio = environment["GIGAAM_AUDIO"] else {
+            throw XCTSkip("Set GIGAAM_STREAMING_MODEL_DIR and GIGAAM_AUDIO to run streaming inference")
+        }
+        let files = try XCTUnwrap(GigaAMModelFiles(rawValue: environment["GIGAAM_MODEL"] ?? GigaAMModelFiles.v4.rawValue))
+        let modelURL = URL(fileURLWithPath: directory)
+        let contexts = GigaAMStreamingRuntime.availableContexts(in: modelURL, files: files)
+        XCTAssertFalse(contexts.isEmpty)
+        let runtime = try GigaAMStreamingRuntime(
+            directory: modelURL, files: files, preprocessorURL: try XCTUnwrap(GigaAMPlugin.preprocessorURL)
+        )
+        let samples = try Self.pcmSamples(Data(contentsOf: URL(fileURLWithPath: audio)))
+        XCTAssertGreaterThan(samples.count, 16_000, "Use a speech fixture longer than one second")
+        let language = environment["GIGAAM_LANGUAGE"]
+        for context in contexts {
+            func transcribe(packetSize: Int) throws -> String {
+                var state = try runtime.makeState(context: context, language: language)
+                for start in stride(from: 0, to: samples.count, by: packetSize) {
+                    _ = try runtime.append(Array(samples[start..<min(start + packetSize, samples.count)]), to: &state)
+                }
+                return try runtime.finish(&state)
+            }
+
+            let first = try transcribe(packetSize: 1_600)
+            let second = try transcribe(packetSize: 5_603)
+            XCTAssertFalse(first.isEmpty)
+            XCTAssertEqual(first, second, "Context: \(context.rawValue) ms")
+            print("GIGAAM_STREAMING_\(context.rawValue) \(first)")
+        }
     }
 
     func testChunkAfterMidSentenceCutStartsLowercase() {
