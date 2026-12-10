@@ -37,6 +37,14 @@ def main():
             args.model, fp16_encoder=False, device="cpu",
             streaming=True, future_context_ms=640,
         )
+        preprocessor = stream.model.preprocessor
+        geometry = (
+            int(preprocessor.n_fft), int(preprocessor.hop_length),
+            int(stream.model.cfg.preprocessor.features), bool(preprocessor.center),
+        )
+        if geometry != (320, 160, 64, False) or int(stream.sample_rate) != 16_000:
+            raise RuntimeError(f"Incompatible bundled preprocessor geometry: {geometry}")
+
         prefix = stream.to_onnx(str(exported), dtype=torch.float32, dynamic_context=True)
         manifest = json.loads((exported / "streaming.json").read_text())
         if prefix != manifest["model_name"] or prefix != f"{args.model}_dynamic":
@@ -45,6 +53,8 @@ def main():
         decoder = stream.model.heads["e2e"].decoder
         decoding = stream.model.decodings["e2e"]
         manifest.update(
+            fft_size=geometry[0], hop_size=geometry[1],
+            feature_channels=geometry[2], center=geometry[3],
             prediction_hidden_size=int(decoder.pred_hidden),
             prediction_layers=int(decoder.lstm.num_layers),
             max_symbols_per_step=int(decoding.max_symbols),
@@ -108,8 +118,8 @@ def main():
             import soundfile as sf
 
             samples, sample_rate = sf.read(args.reference_audio, dtype="float32")
-            if sample_rate != 16_000 or samples.ndim != 1:
-                raise ValueError("Reference audio must be 16 kHz mono")
+            if sample_rate != 16_000 or samples.ndim != 1 or sf.info(args.reference_audio).subtype != "PCM_16":
+                raise ValueError("Reference audio must be 16 kHz mono PCM16")
             waveform = torch.from_numpy(samples)
             reference = {}
             for context in (160, 320, 640):
