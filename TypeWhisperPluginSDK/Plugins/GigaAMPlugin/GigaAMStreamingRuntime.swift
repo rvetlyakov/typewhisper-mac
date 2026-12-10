@@ -22,7 +22,7 @@ final class GigaAMStreamingRuntime: @unchecked Sendable {
     private let maxTokensPerFrame: Int
 
     struct State {
-        var audio = GigaAMStreamingAudioBuffer(fftSize: 400, hopSize: 160)
+        var audio: GigaAMStreamingAudioBuffer
         var features: GigaAMStreamingFeatureBuffer
         var frontend: GigaAMStreamingCache<ORTValue>
         var encoder: GigaAMStreamingCache<ORTValue>
@@ -48,6 +48,7 @@ final class GigaAMStreamingRuntime: @unchecked Sendable {
             throw GigaAMRuntimeError.invalidStreamingManifest
         }
         try manifest.validateStates()
+        _ = try manifest.audioConfiguration()
         _ = try manifest.decoderConfiguration()
         guard let context = GigaAMStreamingContext(rawValue: manifest.futureContextMs) else {
             throw GigaAMRuntimeError.invalidStreamingManifest
@@ -117,11 +118,13 @@ final class GigaAMStreamingRuntime: @unchecked Sendable {
     }
 
     func makeState(context: GigaAMStreamingContext, language: String?) throws -> State {
+        let audio = try manifest.audioConfiguration()
         let packetFrames = try manifest.melFramesPerPacket(context: context, dynamicContext: dynamicContext)
         let shape = [predictionLayers, 1, predictionHiddenSize]
         let zeros = [Float](repeating: 0, count: predictionLayers * predictionHiddenSize)
         return State(
-            features: GigaAMStreamingFeatureBuffer(channels: Self.featureChannels, framesPerPacket: packetFrames),
+            audio: GigaAMStreamingAudioBuffer(fftSize: audio.fftSize, hopSize: audio.hopSize),
+            features: GigaAMStreamingFeatureBuffer(channels: audio.channels, framesPerPacket: packetFrames),
             frontend: GigaAMStreamingCache(prefix: "front", values: try manifest.frontend.states.map(Self.zero)),
             encoder: GigaAMStreamingCache(prefix: "cache", values: try manifest.states.map(Self.zero)),
             position: try Self.scalar(0),
