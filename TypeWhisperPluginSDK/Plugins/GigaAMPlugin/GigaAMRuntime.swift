@@ -379,6 +379,8 @@ struct GigaAMStreamingManifest: Decodable {
     }
 
     let modelName: String
+    let batched: Bool?
+    let ctcLabels: [String]?
     let futureContextMs: Int
     let subsamplingFactor: Int
     let frameShiftMs: Double
@@ -405,6 +407,10 @@ struct GigaAMStreamingManifest: Decodable {
 
     /// Reject malformed shapes and unreasonable allocations before creating ONNX tensors.
     func validateStates() throws {
+        guard batched != true, ctcLabels == nil, !frontend.states.isEmpty, !states.isEmpty,
+              frontend.states.count <= 64, states.count <= 512 else {
+            throw GigaAMRuntimeError.invalidStreamingManifest
+        }
         var totalBytes = 0
         for state in frontend.states + states {
             guard state.shape.count <= 8, state.shape.allSatisfy({ $0 >= 0 }) else {
@@ -435,11 +441,35 @@ struct GigaAMStreamingManifest: Decodable {
 
     enum CodingKeys: String, CodingKey {
         case modelName = "model_name"
+        case batched
+        case ctcLabels = "ctc_labels"
         case futureContextMs = "future_context_ms"
         case subsamplingFactor = "subsampling_factor"
         case frameShiftMs = "frame_shift_ms"
         case encoderDim = "encoder_dim"
         case frontend, step, states
+    }
+}
+
+/// Maps the numbered state inputs to their corresponding next-state outputs.
+/// Replace the cache only after every required output was returned.
+struct GigaAMStreamingCache<Value> {
+    let prefix: String
+    private(set) var values: [Value]
+
+    var inputs: [String: Value] {
+        Dictionary(uniqueKeysWithValues: values.enumerated().map { ("\(prefix)_\($0.offset)", $0.element) })
+    }
+
+    var outputNames: [String] {
+        values.indices.map { "next_\(prefix)_\($0)" }
+    }
+
+    mutating func advance(outputs: [String: Value]) throws {
+        values = try outputNames.map { name in
+            guard let value = outputs[name] else { throw GigaAMRuntimeError.missingOutput(name) }
+            return value
+        }
     }
 }
 
