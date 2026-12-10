@@ -11,13 +11,28 @@ import tempfile
 from pathlib import Path
 
 
+def validate_graph_contract(session, inputs, outputs):
+    actual_inputs = {item.name for item in session.get_inputs()}
+    actual_outputs = {item.name for item in session.get_outputs()}
+    expected_inputs, expected_outputs = set(inputs), set(outputs)
+    if actual_inputs != expected_inputs or not expected_outputs <= actual_outputs:
+        raise RuntimeError(
+            f"Incompatible graph: missing inputs {sorted(expected_inputs - actual_inputs)}, "
+            f"unexpected inputs {sorted(actual_inputs - expected_inputs)}, "
+            f"missing outputs {sorted(expected_outputs - actual_outputs)}"
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=("v4_rnnt", "multilingual_v2_rnnt"), default="v4_rnnt")
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--int8", action="store_true", help="Quantize encoder MatMul/Gemm weights for CPU experiments")
     parser.add_argument("--reference-audio", type=Path, help="Optional 16 kHz mono PCM WAV for PyTorch token parity")
+    parser.add_argument("--reference-language", help="Language conditioning for reference audio (Multilingual v2)")
     args = parser.parse_args()
+    if args.reference_language and (not args.reference_audio or args.model != "multilingual_v2_rnnt"):
+        parser.error("--reference-language requires --reference-audio and Multilingual v2")
     destination = args.output_dir.expanduser().resolve()
     if destination.exists():
         parser.error(f"Refusing to overwrite an existing directory: {destination}")
@@ -36,14 +51,19 @@ def main():
         stream = gigaam.load_model(
             args.model, fp16_encoder=False, device="cpu",
             streaming=True, future_context_ms=640,
+            language=args.reference_language,
         )
         preprocessor = stream.model.preprocessor
         geometry = (
             int(preprocessor.n_fft), int(preprocessor.hop_length),
             int(stream.model.cfg.preprocessor.features), bool(preprocessor.center),
         )
-        if geometry != (320, 160, 64, False) or int(stream.sample_rate) != 16_000:
+        if (geometry != (320, 160, 64, False) or int(stream.sample_rate) != 16_000
+                or int(preprocessor.win_length) != 320):
             raise RuntimeError(f"Incompatible bundled preprocessor geometry: {geometry}")
+
+        if not {160, 320, 640} <= set(stream.supported_future_context_ms):
+            raise RuntimeError("The checkpoint does not support all three streaming contexts")
 
         prefix = stream.to_onnx(str(exported), dtype=torch.float32, dynamic_context=True)
         manifest = json.loads((exported / "streaming.json").read_text())
@@ -109,15 +129,31 @@ def main():
         # incompatible graph names. A Swift/ONNX inference test is still required.
         import onnxruntime as ort
 
+        frontend_states = range(len(manifest["frontend"]["states"]))
+        encoder_states = range(len(manifest["states"]))
+        step_inputs = ["features", "feature_lengths", "context_frames", "position", "cache_valid"]
+        if args.model == "multilingual_v2_rnnt":
+            step_inputs.append("language_vector")
+        contracts = {
+            graphs[0]: (
+                ["features", "feature_lengths"] + [f"front_{i}" for i in frontend_states],
+                ["pre_encoded", "encoded_lengths"] + [f"next_front_{i}" for i in frontend_states],
+            ),
+            graphs[1]: (
+                step_inputs + [f"cache_{i}" for i in encoder_states],
+                ["encoded", "encoded_lengths", "next_position", "next_cache_valid"]
+                + [f"next_cache_{i}" for i in encoder_states],
+            ),
+            graphs[2]: (["x", "hi", "ci"], ["dec", "ho", "co"]),
+            graphs[3]: (["enc", "dec"], ["joint"]),
+        }
         options = ort.SessionOptions()
         for filename in graphs:
             session = ort.InferenceSession(
                 str(bundle / filename), sess_options=options,
                 providers=["CPUExecutionProvider"],
             )
-            if filename == manifest["step"]["file"]:
-                if "context_frames" not in {item.name for item in session.get_inputs()}:
-                    raise RuntimeError("Expected a dynamic-context encoder")
+            validate_graph_contract(session, *contracts[filename])
             del session
 
         if args.reference_audio:
