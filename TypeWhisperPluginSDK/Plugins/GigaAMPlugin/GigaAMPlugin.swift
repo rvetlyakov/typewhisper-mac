@@ -198,14 +198,31 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
         }
     }
 
-    func supportsLiveTranscriptionSession(forModelId modelId: String?) -> Bool {
+    var streamingEnabled: Bool {
+        activationLock.withLock {
+            host?.userDefault(forKey: "streamingEnabled") as? Bool ?? true
+        }
+    }
+
+    func setStreamingEnabled(_ enabled: Bool) {
+        activationLock.withLock {
+            host?.setUserDefault(enabled, forKey: "streamingEnabled")
+            host?.notifyCapabilitiesChanged()
+        }
+    }
+
+    func availableStreamingContexts(forModelId modelId: String? = nil) -> [GigaAMStreamingContext] {
         activationLock.withLock {
             guard let id = modelId ?? selectedModelId,
                   let definition = Self.availableModels.first(where: { $0.id == id }),
                   definition.files != .v3,
-                  let directory = streamingDirectory(for: definition.files) else { return false }
-            return GigaAMStreamingRuntime.hasModel(in: directory, files: definition.files)
+                  let directory = streamingDirectory(for: definition.files) else { return [] }
+            return GigaAMStreamingRuntime.availableContexts(in: directory, files: definition.files)
         }
+    }
+
+    func supportsLiveTranscriptionSession(forModelId modelId: String?) -> Bool {
+        streamingEnabled && !availableStreamingContexts(forModelId: modelId).isEmpty
     }
 
     func createLiveTranscriptionSession(
@@ -216,10 +233,14 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
         let (batch, directory, context, generation) = try activationLock.withLock {
             guard let runtime, loadedModelId == selectedModelId,
                   runtime.files != .v3, let directory = streamingDirectory(for: runtime.files),
-                  GigaAMStreamingRuntime.hasModel(in: directory, files: runtime.files) else {
+                  streamingEnabled else {
                 throw PluginTranscriptionError.notConfigured
             }
-            return (runtime, directory, streamingContext, activationID)
+            let contexts = GigaAMStreamingRuntime.availableContexts(in: directory, files: runtime.files)
+            guard let context = contexts.contains(streamingContext) ? streamingContext : contexts.first else {
+                throw PluginTranscriptionError.notConfigured
+            }
+            return (runtime, directory, context, activationID)
         }
         guard let preprocessorURL = Self.preprocessorURL else {
             throw PluginTranscriptionError.notConfigured
@@ -665,6 +686,8 @@ private struct GigaAMSettingsView: View {
     @State private var showHfToken = false
     @State private var isValidatingToken = false
     @State private var tokenValidationResult: Bool?
+    @State private var streamingEnabled = true
+    @State private var streamingContext: GigaAMStreamingContext = .balanced
 
     private let pollTimer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
@@ -704,6 +727,12 @@ private struct GigaAMSettingsView: View {
                 }
             }
 
+            let contexts = plugin.availableStreamingContexts()
+            if !contexts.isEmpty {
+                Divider()
+                streamingSettings(contexts: contexts)
+            }
+
             if case .error(let message) = modelState {
                 HStack(spacing: 4) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -719,6 +748,8 @@ private struct GigaAMSettingsView: View {
         .onAppear {
             modelState = plugin.modelState
             onDemandModelId = plugin.modelIdLoadedOnDemand
+            streamingEnabled = plugin.streamingEnabled
+            streamingContext = plugin.streamingContext
             if let token = plugin._hfToken, !token.isEmpty {
                 hfTokenInput = token
             }
@@ -748,6 +779,36 @@ private struct GigaAMSettingsView: View {
             if newValue.trimmingCharacters(in: .whitespacesAndNewlines) != storedHfToken {
                 tokenValidationResult = nil
             }
+        }
+    }
+
+    private func streamingSettings(contexts: [GigaAMStreamingContext]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: $streamingEnabled) {
+                Text("Streaming transcription", bundle: bundle)
+            }
+            .onChange(of: streamingEnabled) { _, enabled in
+                plugin.setStreamingEnabled(enabled)
+            }
+
+            Picker(selection: Binding(
+                get: { contexts.contains(streamingContext) ? streamingContext : contexts[0] },
+                set: { context in
+                    streamingContext = context
+                    plugin.setStreamingContext(context)
+                }
+            )) {
+                ForEach(contexts, id: \.self) { context in
+                    Text(verbatim: "\(context.rawValue) ms").tag(context)
+                }
+            } label: {
+                Text("Streaming context", bundle: bundle)
+            }
+            .disabled(!streamingEnabled || contexts.count == 1)
+
+            Text("Smaller contexts reduce the model's lookahead. Actual dictation latency also depends on processing time.", bundle: bundle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
