@@ -95,6 +95,12 @@ def main():
             "".join(f"{piece} {index}\n" for index, piece in enumerate(pieces)),
             encoding="utf-8",
         )
+        # Include every external tensor sidecar, not just the ONNX graphs.
+        manifest["artifact_sizes"] = {
+            path.name: path.stat().st_size
+            for path in sorted(bundle.iterdir())
+            if path.is_file()
+        }
         (bundle / "streaming.json").write_text(
             json.dumps(manifest, indent=2) + "\n", encoding="utf-8",
         )
