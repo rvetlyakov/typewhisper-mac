@@ -392,6 +392,9 @@ struct GigaAMStreamingManifest: Decodable {
     let modelName: String
     let batched: Bool?
     let ctcLabels: [String]?
+    let predictionHiddenSize: Int?
+    let predictionLayers: Int?
+    let maxSymbolsPerStep: Int?
     let futureContextMs: Int
     let subsamplingFactor: Int
     let frameShiftMs: Double
@@ -414,6 +417,17 @@ struct GigaAMStreamingManifest: Decodable {
             throw GigaAMRuntimeError.invalidStreamingManifest
         }
         return Int(frames) * subsamplingFactor
+    }
+
+    /// The TypeWhisper export records the E2E predictor geometry and decoder limit
+    /// from the checkpoint, rather than assuming v3's architecture for newer models.
+    func decoderConfiguration() throws -> (hiddenSize: Int, layers: Int, maxSymbols: Int) {
+        guard let predictionHiddenSize, (1...4096).contains(predictionHiddenSize),
+              let predictionLayers, (1...8).contains(predictionLayers),
+              let maxSymbolsPerStep, (1...64).contains(maxSymbolsPerStep) else {
+            throw GigaAMRuntimeError.invalidStreamingManifest
+        }
+        return (predictionHiddenSize, predictionLayers, maxSymbolsPerStep)
     }
 
     /// Reject malformed shapes and unreasonable allocations before creating ONNX tensors.
@@ -454,6 +468,9 @@ struct GigaAMStreamingManifest: Decodable {
         case modelName = "model_name"
         case batched
         case ctcLabels = "ctc_labels"
+        case predictionHiddenSize = "prediction_hidden_size"
+        case predictionLayers = "prediction_layers"
+        case maxSymbolsPerStep = "max_symbols_per_step"
         case futureContextMs = "future_context_ms"
         case subsamplingFactor = "subsampling_factor"
         case frameShiftMs = "frame_shift_ms"
