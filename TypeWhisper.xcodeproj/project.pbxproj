@@ -18,6 +18,7 @@
 		4D0D00000000000000000011 /* ModuleHostTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D0D00000000000000000010 /* ModuleHostTests.swift */; };
 		6A6A00000000000000000001 /* GigaAMPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A6A00000000000000000009 /* GigaAMPlugin.swift */; };
 		6A6A00000000000000000002 /* GigaAMRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A6A0000000000000000000A /* GigaAMRuntime.swift */; };
+		6A6A000000000000000000F2 /* GigaAMStreamingRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6A6A000000000000000000F1 /* GigaAMStreamingRuntime.swift */; };
 		6A6A00000000000000000003 /* manifest.json in Resources */ = {isa = PBXBuildFile; fileRef = 6A6A0000000000000000000B /* manifest.json */; };
 		6A6A00000000000000000004 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = 6A6A0000000000000000000C /* Localizable.xcstrings */; };
 		6A6A00000000000000000005 /* gigaam_v3_preprocessor.onnx in Resources */ = {isa = PBXBuildFile; fileRef = 6A6A0000000000000000000D /* gigaam_v3_preprocessor.onnx */; };
@@ -945,6 +946,7 @@
 		4D0D00000000000000000010 /* ModuleHostTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModuleHostTests.swift; sourceTree = "<group>"; };
 		6A6A00000000000000000009 /* GigaAMPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GigaAMPlugin.swift; sourceTree = "<group>"; };
 		6A6A0000000000000000000A /* GigaAMRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GigaAMRuntime.swift; sourceTree = "<group>"; };
+		6A6A000000000000000000F1 /* GigaAMStreamingRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GigaAMStreamingRuntime.swift; sourceTree = "<group>"; };
 		6A6A0000000000000000000B /* manifest.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = manifest.json; sourceTree = "<group>"; };
 		6A6A0000000000000000000C /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
 		6A6A0000000000000000000D /* gigaam_v3_preprocessor.onnx */ = {isa = PBXFileReference; lastKnownFileType = file; path = gigaam_v3_preprocessor.onnx; sourceTree = "<group>"; };
@@ -2261,6 +2263,7 @@
 			children = (
 				6A6A00000000000000000009 /* GigaAMPlugin.swift */,
 				6A6A0000000000000000000A /* GigaAMRuntime.swift */,
+				6A6A000000000000000000F1 /* GigaAMStreamingRuntime.swift */,
 				6A6A0000000000000000000D /* gigaam_v3_preprocessor.onnx */,
 				6A6A0000000000000000001A /* THIRD_PARTY_LICENSE.txt */,
 				6A6A0000000000000000001C /* sber.svg */,
@@ -5887,6 +5890,7 @@
 			files = (
 				6A6A00000000000000000001 /* GigaAMPlugin.swift in Sources */,
 				6A6A00000000000000000002 /* GigaAMRuntime.swift in Sources */,
+				6A6A000000000000000000F2 /* GigaAMStreamingRuntime.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
