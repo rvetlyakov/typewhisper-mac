@@ -296,19 +296,72 @@ final class GigaAMPluginTests: XCTestCase {
         XCTAssertGreaterThan(samples.count, 16_000, "Use a speech fixture longer than one second")
         let language = environment["GIGAAM_LANGUAGE"]
         for context in contexts {
-            func transcribe(packetSize: Int) throws -> String {
+            func transcribe(packetSize: Int) throws -> (text: String, tokens: [Int], hadPartial: Bool) {
                 var state = try runtime.makeState(context: context, language: language)
+                var hadPartial = false
                 for start in stride(from: 0, to: samples.count, by: packetSize) {
-                    _ = try runtime.append(Array(samples[start..<min(start + packetSize, samples.count)]), to: &state)
+                    let text = try runtime.append(Array(samples[start..<min(start + packetSize, samples.count)]), to: &state)
+                    hadPartial = hadPartial || !text.isEmpty
                 }
-                return try runtime.finish(&state)
+                let text = try runtime.finish(&state)
+                return (text, state.tokens, hadPartial)
             }
 
             let first = try transcribe(packetSize: 1_600)
             let second = try transcribe(packetSize: 5_603)
-            XCTAssertFalse(first.isEmpty)
-            XCTAssertEqual(first, second, "Context: \(context.rawValue) ms")
-            print("GIGAAM_STREAMING_\(context.rawValue) \(first)")
+            XCTAssertFalse(first.text.isEmpty)
+            XCTAssertTrue(first.hadPartial, "Expected text before finishing; context: \(context.rawValue) ms")
+            XCTAssertEqual(first.text, second.text, "Context: \(context.rawValue) ms")
+            XCTAssertEqual(first.tokens, second.tokens, "Context: \(context.rawValue) ms")
+            print("GIGAAM_STREAMING_\(context.rawValue) \(first.text)")
+            if let referencePath = environment["GIGAAM_STREAMING_REFERENCE"] {
+                let reference = try JSONDecoder().decode(
+                    [String: [Int]].self, from: Data(contentsOf: URL(fileURLWithPath: referencePath))
+                )
+                XCTAssertEqual(first.tokens, try XCTUnwrap(reference[String(context.rawValue)]))
+            }
+        }
+    }
+
+    func testRealStreamingSessionRejectsUseAfterCancellationAndFinish() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let directory = environment["GIGAAM_STREAMING_MODEL_DIR"],
+              let audio = environment["GIGAAM_AUDIO"] else {
+            throw XCTSkip("Set GIGAAM_STREAMING_MODEL_DIR and GIGAAM_AUDIO to run streaming inference")
+        }
+        let files = try XCTUnwrap(GigaAMModelFiles(rawValue: environment["GIGAAM_MODEL"] ?? GigaAMModelFiles.v4.rawValue))
+        let modelURL = URL(fileURLWithPath: directory)
+        let context = try XCTUnwrap(GigaAMStreamingRuntime.availableContexts(in: modelURL, files: files).first)
+        let runtime = try GigaAMStreamingRuntime(
+            directory: modelURL, files: files, preprocessorURL: try XCTUnwrap(GigaAMPlugin.preprocessorURL)
+        )
+        let samples = try Self.pcmSamples(Data(contentsOf: URL(fileURLWithPath: audio)))
+        let cancelled = try GigaAMLiveSession(runtime: runtime, context: context, language: nil,
+                                               detectedLanguage: nil, onProgress: { _ in true })
+        try await cancelled.appendAudio(samples: Array(samples.prefix(1_600)))
+        await cancelled.cancel()
+        do {
+            try await cancelled.appendAudio(samples: [0])
+            XCTFail("Cancelled session accepted audio")
+        } catch is CancellationError {
+            // Expected.
+        }
+        do {
+            _ = try await cancelled.finish()
+            XCTFail("Cancelled session finished")
+        } catch is CancellationError {
+            // Expected.
+        }
+        let completed = try GigaAMLiveSession(runtime: runtime, context: context, language: nil,
+                                               detectedLanguage: nil, onProgress: { _ in true })
+        try await completed.appendAudio(samples: samples)
+        let result = try await completed.finish()
+        XCTAssertFalse(result.text.isEmpty)
+        do {
+            _ = try await completed.finish()
+            XCTFail("Completed session finished a second time")
+        } catch is CancellationError {
+            // Expected.
         }
     }
 
