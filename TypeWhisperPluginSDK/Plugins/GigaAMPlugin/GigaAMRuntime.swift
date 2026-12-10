@@ -295,6 +295,154 @@ enum GigaAMStreamingContext: Int, CaseIterable, Sendable {
     case extended = 640
 }
 
+/// Buffers channel-major log-mel features for the streaming frontend. Only the final
+/// packet is padded, and its valid length is passed to the encoder separately.
+/// This follows GigaAM's EncoderStreamState.take_ready and ONNX forward_many.
+struct GigaAMStreamingFeatureBuffer {
+    struct Packet {
+        let values: [Float]
+        let validFrames: Int
+        let paddedFrames: Int
+    }
+
+    private let channels: Int
+    private let framesPerPacket: Int
+    private var pending: [[Float]]
+
+    init(channels: Int, framesPerPacket: Int) {
+        precondition(channels > 0 && framesPerPacket > 0)
+        self.channels = channels
+        self.framesPerPacket = framesPerPacket
+        pending = Array(repeating: [], count: channels)
+    }
+
+    mutating func append(_ values: [Float], frameCount: Int) throws -> [Packet] {
+        let (expected, overflow) = channels.multipliedReportingOverflow(by: frameCount)
+        guard frameCount >= 0, !overflow, expected == values.count else {
+            throw GigaAMRuntimeError.unexpectedShape([1, channels, frameCount])
+        }
+        guard frameCount > 0 else { return [] }
+        for channel in 0..<channels {
+            let start = channel * frameCount
+            pending[channel].append(contentsOf: values[start..<(start + frameCount)])
+        }
+
+        let ready = pending[0].count / framesPerPacket * framesPerPacket
+        guard ready > 0 else { return [] }
+        let packets = stride(from: 0, to: ready, by: framesPerPacket).map {
+            packet(offset: $0, validFrames: framesPerPacket)
+        }
+        for channel in 0..<channels {
+            pending[channel].removeFirst(ready)
+        }
+        return packets
+    }
+
+    mutating func finish() -> Packet? {
+        let count = pending[0].count
+        guard count > 0 else { return nil }
+        let tail = packet(offset: 0, validFrames: count)
+        pending = Array(repeating: [], count: channels)
+        return tail
+    }
+
+    private func packet(offset: Int, validFrames: Int) -> Packet {
+        var values: [Float] = []
+        values.reserveCapacity(channels * framesPerPacket)
+        for channel in pending {
+            values.append(contentsOf: channel[offset..<(offset + validFrames)])
+            values.append(contentsOf: repeatElement(Float.zero, count: framesPerPacket - validFrames))
+        }
+        return Packet(values: values, validFrames: validFrames, paddedFrames: framesPerPacket)
+    }
+}
+
+/// The streaming manifest emitted by the official GigaAM ONNX exporter. Decode only
+/// fields needed by the Swift runtime; additional upstream metadata is harmless.
+struct GigaAMStreamingManifest: Decodable {
+    struct State: Decodable {
+        enum DataType: String, Decodable {
+            case float32, int32, int64
+        }
+
+        let shape: [Int]
+        let dtype: DataType
+    }
+
+    struct Graph: Decodable {
+        let file: String
+    }
+
+    struct Frontend: Decodable {
+        let file: String
+        let states: [State]
+    }
+
+    let modelName: String
+    let futureContextMs: Int
+    let subsamplingFactor: Int
+    let frameShiftMs: Double
+    let encoderDim: Int
+    let frontend: Frontend
+    let step: Graph
+    let states: [State]
+
+    /// The caller determines dynamic-context support from the actual step graph inputs.
+    func melFramesPerPacket(context: GigaAMStreamingContext, dynamicContext: Bool) throws -> Int {
+        guard dynamicContext || context.rawValue == futureContextMs,
+              GigaAMStreamingContext(rawValue: futureContextMs) != nil,
+              (1...16).contains(subsamplingFactor),
+              frameShiftMs == Double(subsamplingFactor * 10),
+              encoderDim > 0 else {
+            throw GigaAMRuntimeError.invalidStreamingManifest
+        }
+        let frames = Double(context.rawValue) / frameShiftMs
+        guard frames.rounded(.down) == frames else {
+            throw GigaAMRuntimeError.invalidStreamingManifest
+        }
+        return Int(frames) * subsamplingFactor
+    }
+
+    /// Reject malformed shapes and unreasonable allocations before creating ONNX tensors.
+    func validateStates() throws {
+        var totalBytes = 0
+        for state in frontend.states + states {
+            guard state.shape.count <= 8, state.shape.allSatisfy({ $0 >= 0 }) else {
+                throw GigaAMRuntimeError.invalidStreamingManifest
+            }
+            var count = 1
+            for dimension in state.shape {
+                let (size, overflow) = count.multipliedReportingOverflow(by: dimension)
+                guard !overflow, size <= 64 * 1024 * 1024 else {
+                    throw GigaAMRuntimeError.invalidStreamingManifest
+                }
+                count = size
+            }
+            let bytes = count * (state.dtype == .int64 ? 8 : 4)
+            let (total, overflow) = totalBytes.addingReportingOverflow(bytes)
+            guard !overflow, total <= 256 * 1024 * 1024 else {
+                throw GigaAMRuntimeError.invalidStreamingManifest
+            }
+            totalBytes = total
+        }
+        for filename in [frontend.file, step.file] {
+            guard filename.hasSuffix(".onnx"), filename == URL(fileURLWithPath: filename).lastPathComponent,
+                  !filename.contains("\\") else {
+                throw GigaAMRuntimeError.invalidStreamingManifest
+            }
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case modelName = "model_name"
+        case futureContextMs = "future_context_ms"
+        case subsamplingFactor = "subsampling_factor"
+        case frameShiftMs = "frame_shift_ms"
+        case encoderDim = "encoder_dim"
+        case frontend, step, states
+    }
+}
+
 /// The files of one GigaAM ONNX export and how its tokens are decoded.
 enum GigaAMModelFiles: String, Sendable {
     case v3 = "v3_e2e_rnnt"
@@ -362,12 +510,14 @@ enum GigaAMRuntimeError: LocalizedError {
     case missingOutput(String)
     case unexpectedShape([Int])
     case invalidVocabulary
+    case invalidStreamingManifest
 
     var errorDescription: String? {
         switch self {
         case .missingOutput(let name): "GigaAM returned no \(name) output."
         case .unexpectedShape(let shape): "GigaAM returned an unexpected tensor shape \(shape)."
         case .invalidVocabulary: "The GigaAM vocabulary file is invalid."
+        case .invalidStreamingManifest: "The GigaAM streaming model manifest is invalid."
         }
     }
 }
