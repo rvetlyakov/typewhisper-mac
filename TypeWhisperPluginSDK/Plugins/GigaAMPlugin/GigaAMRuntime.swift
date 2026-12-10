@@ -390,6 +390,7 @@ struct GigaAMStreamingManifest: Decodable {
     }
 
     let modelName: String
+    let artifactSizes: [String: Int64]?
     let batched: Bool?
     let ctcLabels: [String]?
     let fftSize: Int?
@@ -479,6 +480,7 @@ struct GigaAMStreamingManifest: Decodable {
 
     enum CodingKeys: String, CodingKey {
         case modelName = "model_name"
+        case artifactSizes = "artifact_sizes"
         case batched
         case ctcLabels = "ctc_labels"
         case fftSize = "fft_size"
@@ -493,6 +495,21 @@ struct GigaAMStreamingManifest: Decodable {
         case frameShiftMs = "frame_shift_ms"
         case encoderDim = "encoder_dim"
         case frontend, step, states
+    }
+}
+
+/// Check the local export's complete file inventory, including external tensor data.
+/// This is a completeness check, not an authenticity check for untrusted ONNX files.
+enum GigaAMStreamingAssets {
+    static func hasFiles(in directory: URL, required: [String], inventory: [String: Int64]?) -> Bool {
+        guard let inventory, !inventory.isEmpty, inventory.count <= 256,
+              Set(required).isSubset(of: inventory.keys) else { return false }
+        return inventory.allSatisfy { name, size in
+            guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\\"),
+                  size > 0 else { return false }
+            let values = try? directory.appendingPathComponent(name).resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+            return values?.isRegularFile == true && values?.fileSize.map(Int64.init) == size
+        }
     }
 }
 
