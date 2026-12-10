@@ -27,10 +27,7 @@ struct StatsWidgetView: View {
                 Image(systemName: "clock")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                Text(data.timeSavedToday)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text("saved")
+                Text("\(data.timeSavedToday) saved")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
