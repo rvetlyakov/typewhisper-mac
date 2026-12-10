@@ -23,7 +23,7 @@ MODEL_DIR="$HOME/Library/Application Support/TypeWhisper-Dev/PluginData/com.type
 
 The export command downloads the original model and creates the dynamic-context
 frontend, encoder step, E2E predictor, joint and vocabulary. It records the
-checkpoint-specific RNN-T configuration in the manifest and refuses to replace
+checkpoint-specific acoustic and RNN-T configuration in the manifest and refuses to replace
 an existing directory. Export needs temporary space for the original checkpoint
 and intermediate graphs. The optional `--int8` flag quantizes the encoder;
 compare its accuracy and speed against FP32 before distributing it.
@@ -53,12 +53,15 @@ swift test --package-path TypeWhisperPluginSDK --filter GigaAMPluginTests
 GIGAAM_STREAMING_MODEL_DIR="$MODEL_DIR" \
   GIGAAM_AUDIO=/absolute/path/to/16khz-mono-pcm16-speech.wav \
   swift test --package-path TypeWhisperPluginSDK \
-  --filter GigaAMPluginTests/testRealStreamingModelIsIndependentOfAudioPacketBoundaries
+  --filter GigaAMPluginTests/testRealStreaming
 ```
 
 For Multilingual v2 set GIGAAM_MODEL=multilingual_v2_rnnt and optionally
 GIGAAM_LANGUAGE to a supported language. Use the same speech fixture for the
-upstream Python reference and the Swift test. Compare the output per context,
+upstream Python reference and the Swift test. For a fresh FP32 export, pass
+`--reference-audio /absolute/path/to/16khz-mono-pcm16-speech.wav` to the exporter
+and set `GIGAAM_STREAMING_REFERENCE="$MODEL_DIR/reference-tokens.json"` when
+running the tests (with the same language settings). Compare the output per context,
 not across different contexts. Also run the host app tests and the App Store
 development build as documented in CONTRIBUTING.md and AGENTS.md.
 
