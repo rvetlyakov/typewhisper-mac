@@ -27,6 +27,7 @@ final class GigaAMRuntime: @unchecked Sendable {
     let files: GigaAMModelFiles
     private let vocabulary: GigaAMVocabulary
     private let lock = NSLock()
+    private var liveRuntime: GigaAMStreamingRuntime?
 
     init(modelDirectory: URL, files: GigaAMModelFiles, preprocessorURL: URL) throws {
         let environment = try ORTEnv(loggingLevel: .warning)
@@ -64,6 +65,16 @@ final class GigaAMRuntime: @unchecked Sendable {
                 tokens = try decodeInGraph(features, featureLength: featureLength, language: language, advance: advance)
             }
             return vocabulary.text(for: tokens)
+        }
+    }
+
+    /// Keep the streaming model lazy so batch-only users never load its weights.
+    func streamingRuntime(directory: URL, preprocessorURL: URL) throws -> GigaAMStreamingRuntime {
+        try lock.withLock {
+            if let liveRuntime { return liveRuntime }
+            let loaded = try GigaAMStreamingRuntime(directory: directory, files: files, preprocessorURL: preprocessorURL)
+            liveRuntime = loaded
+            return loaded
         }
     }
 
