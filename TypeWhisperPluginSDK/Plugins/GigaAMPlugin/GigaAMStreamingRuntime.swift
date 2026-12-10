@@ -49,11 +49,14 @@ final class GigaAMStreamingRuntime: @unchecked Sendable {
         }
         try manifest.validateStates()
         _ = try manifest.decoderConfiguration()
+        guard let context = GigaAMStreamingContext(rawValue: manifest.futureContextMs) else {
+            throw GigaAMRuntimeError.invalidStreamingManifest
+        }
+        _ = try manifest.melFramesPerPacket(context: context, dynamicContext: false)
         return manifest
     }
 
-    static func hasModel(in directory: URL, files: GigaAMModelFiles) -> Bool {
-        guard let manifest = try? readManifest(in: directory, files: files) else { return false }
+    private static func hasModelFiles(in directory: URL, manifest: GigaAMStreamingManifest) -> Bool {
         let filenames = [manifest.frontend.file, manifest.step.file,
                          "\(manifest.modelName)_e2e_decoder.onnx", "\(manifest.modelName)_e2e_joint.onnx",
                          "\(manifest.modelName)_e2e_vocab.txt"]
@@ -65,12 +68,12 @@ final class GigaAMStreamingRuntime: @unchecked Sendable {
     }
 
     static func availableContexts(in directory: URL, files: GigaAMModelFiles) -> [GigaAMStreamingContext] {
-        guard hasModel(in: directory, files: files),
-              let manifest = try? readManifest(in: directory, files: files) else { return [] }
-        if manifest.modelName.hasSuffix("_dynamic") {
-            return GigaAMStreamingContext.allCases
+        guard let manifest = try? readManifest(in: directory, files: files),
+              hasModelFiles(in: directory, manifest: manifest) else { return [] }
+        let dynamic = manifest.modelName.hasSuffix("_dynamic")
+        return GigaAMStreamingContext.allCases.filter {
+            (try? manifest.melFramesPerPacket(context: $0, dynamicContext: dynamic)) != nil
         }
-        return GigaAMStreamingContext(rawValue: manifest.futureContextMs).map { [$0] } ?? []
     }
 
     init(directory: URL, files: GigaAMModelFiles, preprocessorURL: URL) throws {
@@ -92,12 +95,25 @@ final class GigaAMStreamingRuntime: @unchecked Sendable {
         encoder = step
         let names = Set(try step.inputNames())
         dynamicContext = names.contains("context_frames")
-        guard names.contains("language_vector") == (files == .multilingualV2) else {
+        guard dynamicContext == manifest.modelName.hasSuffix("_dynamic"),
+              names.contains("language_vector") == (files == .multilingualV2) else {
             throw GigaAMRuntimeError.invalidStreamingManifest
         }
         predictor = try load(directory.appendingPathComponent("\(manifest.modelName)_e2e_decoder.onnx"))
         joint = try load(directory.appendingPathComponent("\(manifest.modelName)_e2e_joint.onnx"))
         vocabulary = try GigaAMVocabulary(contentsOf: directory.appendingPathComponent("\(manifest.modelName)_e2e_vocab.txt"))
+        let frontendInputs = ["features", "feature_lengths"] + manifest.frontend.states.indices.map { "front_\($0)" }
+        let frontendOutputs = ["pre_encoded", "encoded_lengths"] + manifest.frontend.states.indices.map { "next_front_\($0)" }
+        try Self.validate(frontend, inputs: frontendInputs, outputs: frontendOutputs)
+        var stepInputs = ["features", "feature_lengths", "position", "cache_valid"]
+        if dynamicContext { stepInputs.append("context_frames") }
+        if files == .multilingualV2 { stepInputs.append("language_vector") }
+        stepInputs += manifest.states.indices.map { "cache_\($0)" }
+        let stepOutputs = ["encoded", "encoded_lengths", "next_position", "next_cache_valid"]
+            + manifest.states.indices.map { "next_cache_\($0)" }
+        try Self.validate(encoder, inputs: stepInputs, outputs: stepOutputs)
+        try Self.validate(predictor, inputs: ["x", "hi", "ci"], outputs: ["dec", "ho", "co"])
+        try Self.validate(joint, inputs: ["enc", "dec"], outputs: ["joint"])
     }
 
     func makeState(context: GigaAMStreamingContext, language: String?) throws -> State {
@@ -138,7 +154,7 @@ final class GigaAMStreamingRuntime: @unchecked Sendable {
             guard shape == [1, Self.featureChannels, frames], frames > 0 else {
                 throw GigaAMRuntimeError.unexpectedShape(shape)
             }
-            let values: [Float] = try GigaAMTensor.values(features)
+            let values = try Self.floats(features)
             for packet in try state.features.append(values, frameCount: frames) {
                 try decode(packet, state: &state)
             }
@@ -192,7 +208,7 @@ final class GigaAMStreamingRuntime: @unchecked Sendable {
         let shape = try encoded.tensorTypeAndShapeInfo().shape.map(\.intValue)
         guard shape.count == 3, shape[0] == 1, shape[1] == manifest.encoderDim,
               shape[2] >= valid, valid >= 0 else { throw GigaAMRuntimeError.unexpectedShape(shape) }
-        let values: [Float] = try GigaAMTensor.values(encoded)
+        let values = try Self.floats(encoded)
         let (expected, overflow) = shape[1].multipliedReportingOverflow(by: shape[2])
         guard !overflow, expected == values.count else { throw GigaAMRuntimeError.unexpectedShape(shape) }
 
@@ -209,7 +225,7 @@ final class GigaAMStreamingRuntime: @unchecked Sendable {
                 ],
                 outputNames: ["joint"], runOptions: nil
             )
-            let logits: [Float] = try GigaAMTensor.values(try Self.required("joint", from: outputs))
+            let logits = try Self.floats(try Self.required("joint", from: outputs))
             guard !logits.isEmpty else { throw GigaAMRuntimeError.missingOutput("joint") }
             let token = GigaAMRuntime.argmax(logits)
             guard self.vocabulary.pieces[token] != nil else { throw GigaAMRuntimeError.invalidVocabulary }
@@ -227,12 +243,25 @@ final class GigaAMStreamingRuntime: @unchecked Sendable {
             ],
             outputNames: ["dec", "ho", "co"], runOptions: nil
         )
-        let values: [Float] = try GigaAMTensor.values(try Self.required("dec", from: outputs))
+        let values = try Self.floats(try Self.required("dec", from: outputs))
         guard values.count == predictionHiddenSize else {
             throw GigaAMRuntimeError.unexpectedShape([values.count])
         }
         let prediction = try GigaAMTensor.make(values, type: .float, shape: [1, predictionHiddenSize, 1])
         return (prediction, (try Self.required("ho", from: outputs), try Self.required("co", from: outputs)))
+    }
+
+    private static func validate(_ session: ORTSession, inputs: [String], outputs: [String]) throws {
+        guard Set(try session.inputNames()) == Set(inputs),
+              Set(try session.outputNames()).isSuperset(of: outputs) else {
+            throw GigaAMRuntimeError.invalidStreamingManifest
+        }
+    }
+
+    private static func floats(_ value: ORTValue) throws -> [Float] {
+        let info = try value.tensorTypeAndShapeInfo()
+        guard info.elementType == .float else { throw GigaAMRuntimeError.invalidStreamingManifest }
+        return try GigaAMTensor.values(value)
     }
 
     private static func required(_ name: String, from outputs: [String: ORTValue]) throws -> ORTValue {
@@ -265,11 +294,17 @@ final class GigaAMStreamingRuntime: @unchecked Sendable {
     private static func zero(_ state: GigaAMStreamingManifest.State) throws -> ORTValue {
         // readManifest has already bounded the total size and checked for overflow.
         let count = state.shape.reduce(1, *)
+        let type: ORTTensorElementDataType
+        let elementBytes: Int
         switch state.dtype {
-        case .float32: return try GigaAMTensor.make([Float](repeating: 0, count: count), type: .float, shape: state.shape)
-        case .int32: return try GigaAMTensor.make([Int32](repeating: 0, count: count), type: .int32, shape: state.shape)
-        case .int64: return try GigaAMTensor.make([Int64](repeating: 0, count: count), type: .int64, shape: state.shape)
+        case .float32: type = .float; elementBytes = 4
+        case .int32: type = .int32; elementBytes = 4
+        case .int64: type = .int64; elementBytes = 8
         }
+        guard let data = NSMutableData(length: count * elementBytes) else {
+            throw GigaAMRuntimeError.invalidStreamingManifest
+        }
+        return try ORTValue(tensorData: data, elementType: type, shape: state.shape.map { NSNumber(value: $0) })
     }
 }
 
