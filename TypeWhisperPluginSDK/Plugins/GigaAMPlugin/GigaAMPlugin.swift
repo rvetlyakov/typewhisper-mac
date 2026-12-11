@@ -27,6 +27,9 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
 
     fileprivate var modelState: GigaAMModelState = .notLoaded
 
+    // Type erasure at the property keeps the plugin loadable on macOS 14.
+    private let adaptivePreparation = GigaAMAdaptivePreparation<@Sendable (ArraySlice<Float>) throws -> String>()
+
     private let passiveRestoreController = PluginPassiveModelRestoreController()
     let modelLoadGate = PluginLocalInferenceGate()
     private var _explicitModelLoadTask: Task<Void, Never>?
@@ -54,6 +57,7 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
     func activate(host: HostServices) {
         activationLock.withLock {
             activationID = UUID()
+            adaptivePreparation.reset()
             self.host = host
             _selectedModelId = host.userDefault(forKey: "selectedModel") as? String
                 ?? Self.availableModels.first?.id
@@ -72,6 +76,7 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
             explicitModelLoadTask?.cancel()
             explicitModelLoadTask = nil
             passiveRestoreController.cancel()
+            adaptivePreparation.reset()
             activationID = UUID()
             runtime = nil
             loadedModelId = nil
@@ -190,6 +195,9 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
         onProgress: @Sendable @escaping (String) -> Bool
     ) async throws -> PluginTranscriptionResult {
         try await PluginLocalInferenceGate.shared.withLock { [self] in
+            let (runtime, accelerated) = activationLock.withLock {
+                (runtime, runtime?.files == .v4 ? adaptivePreparation.ready : nil)
+            }
             guard let runtime else { throw PluginTranscriptionError.notConfigured }
             guard !translate else {
                 throw PluginTranscriptionError.apiError(String(localized: "GigaAM cannot translate.", bundle: gigaAMPluginBundle))
@@ -197,6 +205,22 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
             let detected = runtime.files.transcriptLanguage(for: language)
             let progress = GigaAMTranscriptProgress()
             do {
+                if let accelerated, !audio.samples.isEmpty {
+                    var transcript = ""
+                    let finished = try GigaAMAdaptivePolicy.transcribe(
+                        audio.samples,
+                        recognize: accelerated.value,
+                        publish: { raw in
+                            let text = GigaAMVocabulary.normalizeSpacing(raw)
+                            transcript = progress.append(progress.continuing(text))
+                            guard onProgress(transcript) else { throw CancellationError() }
+                        },
+                        failed: { adaptivePreparation.reject(accelerated) }
+                    )
+                    if finished {
+                        return PluginTranscriptionResult(text: transcript, detectedLanguage: detected)
+                    }
+                }
                 return try await PluginAudioChunking.transcribe(
                     audio, maximumChunkDuration: GigaAMRuntime.maximumChunkDuration
                 ) { chunk in
@@ -280,6 +304,7 @@ extension GigaAMPlugin {
                 host?.setUserDefault(modelDef.id, forKey: "selectedModel")
                 host?.setUserDefault(modelDef.id, forKey: "loadedModel")
                 modelState = .ready(modelDef.id)
+                triggerPrewarmModel()
                 host?.notifyCapabilitiesChanged()
             }
         } catch is CancellationError {
@@ -337,6 +362,32 @@ extension GigaAMPlugin {
     static var preprocessorURL: URL? {
         gigaAMPluginBundle.url(forResource: "gigaam_v3_preprocessor", withExtension: "onnx")
     }
+
+    /// Optional host selector. Only an explicitly installed asset can enable this path.
+    @objc func triggerPrewarmModel() {
+        #if !APPSTORE && arch(arm64)
+        guard #available(macOS 15, *) else { return }
+        activationLock.withLock {
+            guard runtime?.files == .v4,
+                  let directory = host?.pluginDataDirectory.appendingPathComponent("accelerators", isDirectory: true) else { return }
+            let root = directory.appendingPathComponent(GigaAMAdaptiveAssets.directoryName, isDirectory: true)
+            guard FileManager.default.fileExists(atPath: root.appendingPathComponent("runtime.json").path) else { return }
+            adaptivePreparation.start {
+                let accelerated = try await GigaAMAdaptiveRuntime.prepare(
+                    assets: .init(root: root),
+                    cache: directory.appendingPathComponent("compiled-v1", isDirectory: true)
+                )
+                return { try accelerated.transcribe($0) }
+            }
+        }
+        #endif
+    }
+
+    #if SWIFT_PACKAGE
+    func waitForAdaptivePreparation() async -> Bool {
+        await adaptivePreparation.wait()
+    }
+    #endif
 
     @objc func triggerAutoUnload() { unloadModel(clearPersistence: false) }
     @objc func triggerRestoreModel() {
@@ -397,6 +448,7 @@ extension GigaAMPlugin {
             explicitModelLoadTask?.cancel()
             explicitModelLoadTask = nil
             passiveRestoreController.cancel()
+            adaptivePreparation.reset()
             runtime = nil
             loadedModelId = nil
             modelState = .notLoaded

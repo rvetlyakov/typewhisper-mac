@@ -74,3 +74,83 @@ Measure end-to-end p50/p95 before and after warm-up, encoder/decoder time, RAM,
 and output quality on the same RU/EN corpus. Preserve a safe CPU fallback.
 Only port the encoder to MLX Swift if native Core ML fails latency or quality
 targets. No Python runtime, new default model, or UI change in this spike.
+
+## Branch implementation: native Adaptive Core ML
+
+This optional backend is limited to GigaAM v4 RNN-T on Apple Silicon and macOS
+15 or newer in the direct distribution. The plugin still loads the ordinary
+ONNX model first. v3, Multilingual v2, macOS 14 and the Mac App Store edition
+use the existing ONNX path. There is no model download, model-ID change,
+window setting, layout change or live streaming in this implementation.
+
+After a v4 model loads, the plugin checks for an explicitly installed
+[Adaptive Core ML asset](https://huggingface.co/ilsvls/gigaam-v4-adaptive-coreml/tree/3b72964e23eeddb149db128a3b7c90d08d307ffd).
+It checks the pinned SHA-256 digests of the files it uses, compiles the encoder
+to a persistent cache, then loads and primes the short and main functions off
+the host inference gate. Both must be ready before requests take the Core ML
+path. An unavailable or failed accelerator falls back to local ONNX. A failed
+job is not replayed after progress was delivered, and model unload invalidates
+pending preparation. No periodic inference is used to keep the graph alive.
+
+The accelerator preserves the whole input, cuts long recordings at quiet
+points within a maximum 9.8-second window, and selects the smallest function
+that fits the actual feature count. GigaAM v4 E2E decoding uses compatible
+FP32 head weights and a native Swift frontend/decoder with Accelerate. VAD,
+larger encoder profiles and GPU execution are not enabled in the plugin.
+
+### Install and remove the accelerator in a development build
+
+Keep the existing ONNX v4 model. Obtain the exact revision linked above
+(the independent conversion and source checkpoint include MIT license notices)
+and keep the downloaded asset's license with it. With the Dev app closed,
+copy the unpacked asset directory as shown; the directory must contain
+`runtime.json` and `encoder-shared` directly. No model files belong in Git.
+
+```bash
+asset=/path/to/gigaam-v4-adaptive-coreml
+accelerators="$HOME/Library/Application Support/TypeWhisper-Dev/PluginData/com.typewhisper.gigaam/accelerators"
+destination="$accelerators/gigaam-v4-coreml-v1"
+test -f "$asset/runtime.json" && test ! -e "$destination" &&
+  mkdir -p "$accelerators" && ditto "$asset" "$destination"
+```
+
+Launch the branch's Dev build and select GigaAM v4. Stop the Dev app and move
+`gigaam-v4-coreml-v1` and its sibling `compiled-v1` to the Trash to revert.
+Do not remove the plugin's `models` directory. The plugin does not fetch
+the asset during restore or prompt for it. To recover a stale compiled cache,
+quit the Dev app and move only `compiled-v1` to the Trash before retrying.
+
+### Verification contract
+
+- `bash scripts/ci-checks.sh` and `scripts/pr-preflight.sh upstream/main`.
+- `swift test --package-path TypeWhisperPluginSDK --filter GigaAM` covers the
+  cut/shape selection, cancellation, fallback and obsolete preparation. For
+  real-model tests set `GIGAAM_COREML_MODEL_DIR`, `GIGAAM_MODEL_DIR` (the ONNX v4
+  snapshot) and `GIGAAM_AUDIO` (a short mono 16 kHz PCM command). Set
+  `GIGAAM_MODEL=v4_rnnt`. For the transcript parity test also set
+  `GIGAAM_COREML_CORPUS` to JSON with entries
+  `{"path": "/absolute/clip.wav", "text": "reference transcript"}`.
+- After building the host, time hotkey release to confirmed TextEdit insertion:
+  first use, warm use, after unload, and with a parallel Recorder transcription.
+  Core ML recognition-only timings and direct plugin tests do not measure that
+  host/UI latency. Use separate Dev data; do not capture real dictation contents.
+
+### Release-mode plugin measurements on M3 Pro
+
+macOS 27.2.1, Swift 6, the app's SDK and the plugin's locked ONNX Runtime
+1.24.2. The real-model test restores the CPU model from local files, runs a
+short 16 kHz Russian command through the plugin, primes the real Core ML
+graphs, repeats the same command, and checks that automatic unload clears
+both engines without discarding the user's saved model choice.
+
+| Input | CPU ONNX | Adaptive Core ML |
+| --- | ---: | ---: |
+| 0.97 s Russian command, plugin call, median of seven warm requests | 33.78 ms | 10.19 ms |
+
+Both paths returned the same text and language for the command. The new
+native runtime matched the benchmark transcripts on all 34 recordings,
+including short, long, noisy and mixed-language material. That checks parity
+with the selected Core ML configurations, not universal parity with CPU ONNX
+for differently segmented long recordings. Cold preparation was about
+16 seconds; re-opening the already compiled package was under one second in
+the isolated runtime test. Neither figure measures hotkey-to-insertion.
