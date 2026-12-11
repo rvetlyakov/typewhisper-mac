@@ -1,8 +1,9 @@
-# GigaAM v4: Apple Silicon acceleration spike
+# GigaAM v4: Apple Silicon acceleration
 
-This branch is based on the fork's current main (same source tree as upstream
-`22e4629a`). It does not import the separate CPU streaming branch. Installed
-applications, weights, model defaults, and production code are unchanged.
+The initial spike used the same source tree as upstream `22e4629a`
+and left the installed app and its model defaults unchanged. The later
+[branch implementation](#branch-implementation-native-adaptive-core-ml)
+adds an opt-in batch backend without importing the CPU streaming branch.
 
 ## Measurements on an M3 Pro
 
@@ -56,7 +57,7 @@ the attention reshape. Do not enable this configuration by default.
   packages are for V3 RNNT, not V4 E2E. [FluidAudio](https://github.com/FluidInference/FluidAudio)
   is a Swift/Core ML integration and measurement reference, not a GigaAM runtime.
 
-## Recommended next experiment
+## Initial spike: recommended next experiment
 
 Benchmark a contiguous native FP16 Core ML V4 encoder first, with short fixed
 profiles (for example 128/256/512/1024 mel frames, after proving masks and
@@ -154,3 +155,13 @@ with the selected Core ML configurations, not universal parity with CPU ONNX
 for differently segmented long recordings. Cold preparation was about
 16 seconds; re-opening the already compiled package was under one second in
 the isolated runtime test. Neither figure measures hotkey-to-insertion.
+
+The repository preflight completed: 1,640 XCTest cases reported, 22 skipped,
+zero failures. A focused release-mode package run using the real ONNX and
+Core ML assets passed all 20 GigaAM tests without skips. The direct Debug
+app and the GigaAM bundle for both Xcode projects compiled. The direct app
+also opened a fixture window without modifying installed app preferences
+(`scripts/check_test_host_preferences.py screenshot-run <Dev.app> general`).
+The App Store bundle check was unsigned; it did not test a signed archive
+or distribution. Live dictation insertion and Recorder contention are
+manual acceptance checks, not results from this run.
