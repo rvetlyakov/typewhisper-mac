@@ -19,19 +19,65 @@ final class GigaAMAdaptiveRuntime: @unchecked Sendable {
         try assets.validate()
         let frontend = try assets.features()
         let decoder = try assets.decoder()
-        let fileManager = FileManager.default
+        let models = try await preparedModels(source: assets.root.appendingPathComponent(GigaAMAdaptiveAssets.encoder), cache: cache)
+        return GigaAMAdaptiveRuntime(models: models, frontend: frontend, decoder: decoder)
+    }
+
+    private struct CacheIdentity: Equatable {
+        let volume: UInt64
+        let file: UInt64
+        let modifiedAt: Date?
+    }
+    private static let cachePublication = NSLock()
+
+    private static func identity(of url: URL) throws -> CacheIdentity? {
+        let manager = FileManager.default
+        do {
+            let attributes = try manager.attributesOfItem(atPath: url.path)
+            guard let volume = attributes[.systemNumber] as? NSNumber,
+                  let file = attributes[.systemFileNumber] as? NSNumber else {
+                throw GigaAMAdaptiveError.invalidAsset("compiled model cache")
+            }
+            return CacheIdentity(volume: volume.uint64Value, file: file.uint64Value,
+                                 modifiedAt: attributes[.modificationDate] as? Date)
+        } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+            return nil
+        }
+    }
+
+    private static func preparedModels(source: URL, cache: URL) async throws -> [GigaAMAdaptiveProfile: MLModel] {
+        let manager = FileManager.default
         let destination = cache.appendingPathComponent("encoder-v1.mlmodelc", isDirectory: true)
-        try fileManager.createDirectory(at: cache, withIntermediateDirectories: true)
-        if !fileManager.fileExists(atPath: destination.path) {
-            let compiled = try await MLModel.compileModel(at: assets.root.appendingPathComponent(GigaAMAdaptiveAssets.encoder))
-            defer { try? fileManager.removeItem(at: compiled) }
-            try Task.checkCancellation()
-            // Another generation may already have published this same pinned graph.
-            do { try fileManager.moveItem(at: compiled, to: destination) }
-            catch {
-                guard fileManager.fileExists(atPath: destination.path) else { throw error }
+        try manager.createDirectory(at: cache, withIntermediateDirectories: true)
+        let previous = try identity(of: destination)
+        if previous != nil {
+            do {
+                return try await loadProfiles(from: destination)
+            } catch {
+                // Incompatible or partial cached graphs are repaired once. A cancelled
+                // generation must never replace a newer generation's cache.
+                try Task.checkCancellation()
+                if error is CancellationError { throw error }
             }
         }
+
+        let compiled = try await MLModel.compileModel(at: source)
+        defer { try? manager.removeItem(at: compiled) }
+        try cachePublication.withLock {
+            try Task.checkCancellation()
+            let current = try identity(of: destination)
+            guard current == previous || current == nil else { return }
+            if current == nil {
+                try manager.moveItem(at: compiled, to: destination)
+            } else {
+                _ = try manager.replaceItemAt(destination, withItemAt: compiled)
+            }
+        }
+        // A second failure propagates immediately: never loop or block the CPU backend.
+        return try await loadProfiles(from: destination)
+    }
+
+    private static func loadProfiles(from destination: URL) async throws -> [GigaAMAdaptiveProfile: MLModel] {
         var models: [GigaAMAdaptiveProfile: MLModel] = [:]
         for profile in GigaAMAdaptiveProfile.allCases {
             try Task.checkCancellation()
@@ -45,7 +91,7 @@ final class GigaAMAdaptiveRuntime: @unchecked Sendable {
             models[profile] = model
         }
         try Task.checkCancellation()
-        return GigaAMAdaptiveRuntime(models: models, frontend: frontend, decoder: decoder)
+        return models
     }
 
     func transcribe(_ samples: ArraySlice<Float>) throws -> String {

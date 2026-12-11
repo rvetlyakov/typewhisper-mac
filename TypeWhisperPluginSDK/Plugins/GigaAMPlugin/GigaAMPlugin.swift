@@ -675,7 +675,7 @@ private struct GigaAMSettingsView: View {
                 .font(.headline)
 
             Text(
-                "GigaAM by Sber transcribes locally on the CPU with punctuation and capitalization. Choose v3 for Russian, v4 for Russian and English, or Multilingual v2 for 21 languages.",
+                "GigaAM by Sber transcribes locally with punctuation and capitalization. Choose v3 for Russian, v4 for Russian and English, or Multilingual v2 for 21 languages.",
                 bundle: bundle
             )
             .font(.callout)

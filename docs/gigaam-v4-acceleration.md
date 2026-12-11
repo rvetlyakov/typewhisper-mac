@@ -89,9 +89,13 @@ After a v4 model loads, the plugin checks for an explicitly installed
 It checks the pinned SHA-256 digests of the files it uses, compiles the encoder
 to a persistent cache, then loads and primes the short and main functions off
 the host inference gate. Both must be ready before requests take the Core ML
-path. An unavailable or failed accelerator falls back to local ONNX. A failed
-job is not replayed after progress was delivered, and model unload invalidates
-pending preparation. No periodic inference is used to keep the graph alive.
+path. A compiled graph that fails to load or warm is replaced from the validated
+source once; failure of that retry leaves local ONNX active. An inference error
+can fall back to ONNX until the first nonempty transcript is published. Model
+unload invalidates pending preparation. The host's existing auto-unload
+preference still owns residency (10 minutes of inactivity by default). No
+periodic inference is used to keep the graph alive; the compiled disk cache is
+kept across model unload.
 
 The accelerator preserves the whole input, cuts long recordings at quiet
 points within a maximum 9.8-second window, and selects the smallest function

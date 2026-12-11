@@ -61,6 +61,8 @@ final class GigaAMAdaptiveHostTests: XCTestCase {
         XCTAssertFalse(acceleratedText.text.isEmpty)
         XCTAssertEqual(acceleratedText.detectedLanguage, cpuText.detectedLanguage)
         let acceleratedMedian = try await Self.sampleMedian(for: clip, plugin: plugin)
+        let stillAccelerated = await plugin.waitForAdaptivePreparation()
+        XCTAssertTrue(stillAccelerated, "Inference must not silently fall back to ONNX during the model test")
         print("GigaAM plugin median CPU: \(cpuMedian); Adaptive Core ML: \(acceleratedMedian)")
 
         // The small controlled command must produce the same result through both backends.

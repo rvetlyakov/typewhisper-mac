@@ -78,7 +78,7 @@ enum GigaAMAdaptivePolicy {
             }
             try Task.checkCancellation()
             try publish(text)
-            published = true
+            published = published || !text.isEmpty
         }
         return true
     }

@@ -4,6 +4,25 @@ import XCTest
 @testable import GigaAMPlugin
 
 final class GigaAMAdaptiveTests: XCTestCase {
+    func testBundledSettingsAndErrorsHaveAllShippedLocalizations() throws {
+        let description = "GigaAM by Sber transcribes locally with punctuation and capitalization. Choose v3 for Russian, v4 for Russian and English, or Multilingual v2 for 21 languages."
+        let error = "GigaAM transcription failed: %@"
+        let manifestURL = try XCTUnwrap(gigaAMPluginBundle.url(forResource: "manifest", withExtension: "json"))
+        struct Manifest: Decodable { let descriptions: [String: String] }
+        let manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: manifestURL))
+        XCTAssertEqual(gigaAMPluginBundle.developmentLocalization, "en")
+        for code in ["de", "es", "ja", "ru", "zh-Hans"] {
+            let path = try XCTUnwrap(gigaAMPluginBundle.path(forResource: code, ofType: "lproj"), code)
+            let localized = try XCTUnwrap(Bundle(path: path), code)
+            let descriptionText = localized.localizedString(forKey: description, value: nil, table: nil)
+            let errorText = localized.localizedString(forKey: error, value: nil, table: nil)
+            XCTAssertNotEqual(descriptionText, description, code)
+            XCTAssertNotEqual(errorText, error, code)
+            XCTAssertTrue(errorText.contains("%@"), code)
+            XCTAssertFalse(manifest.descriptions[code, default: ""].isEmpty, code)
+        }
+    }
+
     func testShortestProfileThatFitsActualMelFrames() {
         XCTAssertEqual(GigaAMAdaptivePolicy.profile(frameCount: 1), .short)
         XCTAssertEqual(GigaAMAdaptivePolicy.profile(frameCount: 512), .short)
@@ -106,6 +125,40 @@ extension GigaAMAdaptiveTests {
         )) { XCTAssertTrue($0 is Failure) }
         XCTAssertEqual(published, ["First"])
         XCTAssertEqual(failures, 2)
+    }
+
+    func testEmptyFirstChunkStillAllowsFallbackOnSecondChunkFailure() throws {
+        let audio = [Float](repeating: 0, count: GigaAMAdaptivePolicy.maximumSamples + 100)
+        var chunks = 0
+        var output: [String] = []
+        let finished = try GigaAMAdaptivePolicy.transcribe(
+            audio, recognize: { _ in
+                chunks += 1
+                if chunks == 2 { throw Failure.encoder }
+                return ""
+            }, publish: { output.append($0) }, failed: {}
+        )
+        XCTAssertFalse(finished)
+        XCTAssertTrue(output.allSatisfy(\.isEmpty))
+        XCTAssertEqual(chunks, 2)
+    }
+
+    @MainActor
+    func testRealAdaptiveModelRecoversFromCorruptCompiledCache() async throws {
+        guard #available(macOS 15, *) else { throw XCTSkip("Multifunction Core ML needs macOS 15") }
+        guard let root = ProcessInfo.processInfo.environment["GIGAAM_COREML_MODEL_DIR"] else {
+            throw XCTSkip("Set GIGAAM_COREML_MODEL_DIR to the verified model package")
+        }
+        let cache = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
+        let damaged = cache.appendingPathComponent("encoder-v1.mlmodelc", isDirectory: true)
+        let sentinel = damaged.appendingPathComponent("incomplete")
+        let manager = FileManager.default
+        try manager.createDirectory(at: damaged, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: cache) }
+        try Data().write(to: sentinel)
+        let runtime = try await GigaAMAdaptiveRuntime.prepare(assets: .init(root: URL(fileURLWithPath: root)), cache: cache)
+        XCTAssertFalse(manager.fileExists(atPath: sentinel.path))
+        _ = try runtime.transcribe(Array(repeating: Float.zero, count: 16_000)[...])
     }
 
     func testProgressCancellationDoesNotDisableAccelerator() {

@@ -247,6 +247,30 @@
             "state": "translated",
             "value": "GigaAM"
           }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GigaAM"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GigaAM"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GigaAM"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GigaAM"
+          }
         }
       }
     },
@@ -488,36 +512,36 @@
         }
       }
     },
-    "GigaAM by Sber transcribes locally on the CPU with punctuation and capitalization. Choose v3 for Russian, v4 for Russian and English, or Multilingual v2 for 21 languages.": {
+    "GigaAM by Sber transcribes locally with punctuation and capitalization. Choose v3 for Russian, v4 for Russian and English, or Multilingual v2 for 21 languages.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "GigaAM von Sber transkribiert lokal auf der CPU mit Satzzeichen und Großschreibung. Wähle v3 für Russisch, v4 für Russisch und Englisch oder Multilingual v2 für 21 Sprachen."
+            "value": "GigaAM von Sber transkribiert lokal mit Satzzeichen und Großschreibung. Wähle v3 für Russisch, v4 für Russisch und Englisch oder Multilingual v2 für 21 Sprachen."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "GigaAM de Sber transcribe localmente en la CPU con puntuación y mayúsculas. Elige v3 para ruso, v4 para ruso e inglés o Multilingual v2 para 21 idiomas."
+            "value": "GigaAM de Sber transcribe localmente con puntuación y mayúsculas. Elige v3 para ruso, v4 para ruso e inglés o Multilingual v2 para 21 idiomas."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "SberのGigaAMはCPU上でローカルに文字起こしを行い、句読点と大文字を補います。ロシア語にはv3、ロシア語と英語にはv4、21言語にはMultilingual v2を選べます。"
+            "value": "SberのGigaAMは端末上で文字起こしを行い、句読点と大文字を補います。ロシア語にはv3、ロシア語と英語にはv4、21言語にはMultilingual v2を選べます。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sber 的 GigaAM 在本机 CPU 上转写语音，并自动添加标点和处理大小写。v3 支持俄语，v4 支持俄语和英语，Multilingual v2 支持 21 种语言。"
+            "value": "Sber 的 GigaAM 在本机转写语音，并自动添加标点和处理大小写。v3 支持俄语，v4 支持俄语和英语，Multilingual v2 支持 21 种语言。"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "GigaAM от Сбера распознаёт речь локально на процессоре, восстанавливает пунктуацию и регистр букв. Модель v3 поддерживает русский, v4 — русский и английский, Multilingual v2 — 21 язык."
+            "value": "GigaAM от Сбера распознаёт речь локально, восстанавливает пунктуацию и регистр букв. Модель v3 поддерживает русский, v4 — русский и английский, Multilingual v2 — 21 язык."
           }
         }
       }
@@ -1020,6 +1044,18 @@
             "state": "translated",
             "value": "GigaAM 不支持翻译。"
           }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GigaAM kann nicht übersetzen."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GigaAM は翻訳に対応していません。"
+          }
         }
       }
     },
@@ -1041,6 +1077,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "GigaAM 转录失败：%@"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GigaAM-Transkription fehlgeschlagen: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GigaAM の文字起こしに失敗しました: %@"
           }
         }
       }
@@ -1064,6 +1112,18 @@
             "state": "translated",
             "value": "仓库 ID 无效：%@"
           }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ungültige Repository-ID: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リポジトリ ID が無効です: %@"
+          }
         }
       }
     },
@@ -1085,6 +1145,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "下载的模型不完整：%@"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Das heruntergeladene Modell ist unvollständig: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ダウンロードしたモデルが不完全です: %@"
           }
         }
       }
@@ -1108,6 +1180,18 @@
             "state": "translated",
             "value": "GigaAM 未返回 %@ 输出。"
           }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GigaAM hat keine Ausgabe für %@ zurückgegeben."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GigaAM から %@ の出力が返されませんでした。"
+          }
         }
       }
     },
@@ -1130,6 +1214,18 @@
             "state": "translated",
             "value": "GigaAM 返回了意外的张量形状：%@。"
           }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GigaAM hat eine unerwartete Tensorform zurückgegeben: %@."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GigaAM から予期しないテンソル形状 %@ が返されました。"
+          }
         }
       }
     },
@@ -1151,6 +1247,18 @@
           "stringUnit": {
             "state": "translated",
             "value": "GigaAM 词表文件无效。"
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Die Vokabulardatei von GigaAM ist ungültig."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GigaAM の語彙ファイルが無効です。"
           }
         }
       }
