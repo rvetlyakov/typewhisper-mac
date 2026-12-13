@@ -107,7 +107,8 @@ to a persistent cache, then loads and primes the short and main functions off
 the host inference gate. Both must be ready before requests take the Core ML
 path. A compiled graph that fails to load or warm is replaced from the validated
 source once; failure of that retry leaves local ONNX active. An inference error
-can fall back to ONNX until the first nonempty transcript is published. Model
+can fall back to ONNX while no nonempty progress has been delivered. Batch
+calls without a progress observer can retry the full recording on ONNX. Model
 unload invalidates pending preparation. The compiled disk cache survives unload.
 
 ### Model residency
@@ -141,15 +142,16 @@ larger encoder profiles and GPU execution are not enabled in the plugin.
 
 ### Live preview and text insertion
 
-GigaAM v4 remains a batch engine in both modes. With GigaAM as the preview
+GigaAM v4 does not support streaming recognition in either mode. With GigaAM as the preview
 engine, TypeWhisper can re-transcribe up to the most recent 10 seconds of
 speech at roughly three-second intervals while recording. A partial can change
-as it gains context. After recording ends, GigaAM processes the full recording.
+as it gains context. Your dictation engine produces the final text. If that
+engine is GigaAM, it transcribes the full recording after you stop.
 
 **Appearance → Indicator → Show live transcript preview** controls the
 overlay. **Advanced → Recording → Show live transcript in the active text
 field** is independent: when enabled, it also writes partial text into the
-active field, including chat composers. To see the draft without putting it
+active field. To see the draft without putting it
 in the editor, turn off the active-field option and leave preview enabled.
 If the preview switch is not shown, choose an indicator style that displays
 text. To see no drafts at all, turn off both switches. The active-field

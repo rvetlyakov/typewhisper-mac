@@ -29,9 +29,9 @@ final class GigaAMAdaptiveTests: XCTestCase {
                 "Follow TypeWhisper frees memory after its idle timeout (10 minutes by default). Never unload GigaAM keeps the selected model ready between recordings while TypeWhisper is open.",
                 "For faster repeated dictation, choose Neural Engine and Never unload GigaAM. Core ML warms up when the model loads; recognition can use the CPU until it is ready. In one M3 Pro test, the idle process with the warmed model used about 310 MiB of physical memory. Usage varies by Mac.",
                 "Preview and live insertion",
-                "When GigaAM is used for preview, it rechecks up to the last 10 seconds about every 3 seconds. The draft can change. After you stop, GigaAM transcribes the full recording.",
+                "GigaAM does not support streaming recognition. When selected as the preview engine in TypeWhisper, it reprocesses up to the last 10 seconds of audio about every 3 seconds. The preview may change. The selected dictation engine produces the final transcript after recording.",
                 "Hide the draft in Appearance → Indicator → Show live transcript preview. If you do not see the preview setting, choose an indicator style that shows text.",
-                "If draft text appears in Telegram or another app, turn off Advanced → Recording → Show live transcript in the active text field. You can leave the indicator preview on. Your final text is still inserted when you stop."
+                "To insert only the final transcript, turn off Advanced → Recording → Show live transcript in the active text field in TypeWhisper. The indicator preview is independent and can stay enabled."
             ] {
                 XCTAssertNotEqual(localized.localizedString(forKey: key, value: nil, table: nil), key, code)
             }
@@ -153,6 +153,24 @@ extension GigaAMAdaptiveTests {
         )) { XCTAssertTrue($0 is Failure) }
         XCTAssertEqual(published, ["First"])
         XCTAssertEqual(failures, 2)
+    }
+
+    func testBatchRequestCanRetryAfterRecognizingPartOfTheAudio() throws {
+        let audio = [Float](repeating: 0, count: GigaAMAdaptivePolicy.maximumSamples + 100)
+        var chunks = 0
+        var draft: [String] = []
+        var failures = 0
+        let finished = try GigaAMAdaptivePolicy.transcribe(
+            audio, progressIsObservable: false, recognize: { _ in
+                chunks += 1
+                if chunks == 2 { throw Failure.encoder }
+                return "First segment"
+            }, publish: { draft.append($0) }, failed: { failures += 1 }
+        )
+        XCTAssertFalse(finished, "The caller can retry the full audio because no progress was observed")
+        XCTAssertEqual(draft, ["First segment"])
+        XCTAssertEqual(chunks, 2)
+        XCTAssertEqual(failures, 1)
     }
 
     func testEmptyFirstChunkStillAllowsFallbackOnSecondChunkFailure() throws {

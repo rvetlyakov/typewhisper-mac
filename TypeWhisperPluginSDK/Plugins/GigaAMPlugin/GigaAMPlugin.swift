@@ -215,13 +215,19 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
     func transcribe(
         audio: AudioData, language: String?, translate: Bool, prompt: String?
     ) async throws -> PluginTranscriptionResult {
-        try await transcribe(audio: audio, language: language, translate: translate, prompt: prompt,
-                             onProgress: { _ in true })
+        try await transcribeAudio(audio, language: language, translate: translate, onProgress: nil)
     }
 
     func transcribe(
         audio: AudioData, language: String?, translate: Bool, prompt: String?,
         onProgress: @Sendable @escaping (String) -> Bool
+    ) async throws -> PluginTranscriptionResult {
+        try await transcribeAudio(audio, language: language, translate: translate, onProgress: onProgress)
+    }
+
+    private func transcribeAudio(
+        _ audio: AudioData, language: String?, translate: Bool,
+        onProgress: (@Sendable (String) -> Bool)?
     ) async throws -> PluginTranscriptionResult {
         try await PluginLocalInferenceGate.shared.withLock { [self] in
             // Keep this request on the same backend across chunks, even if the user switches.
@@ -233,17 +239,18 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
                 throw PluginTranscriptionError.apiError(String(localized: "GigaAM cannot translate.", bundle: gigaAMPluginBundle))
             }
             let detected = runtime.files.transcriptLanguage(for: language)
-            let progress = GigaAMTranscriptProgress()
             do {
                 if let accelerated, !audio.samples.isEmpty {
+                    let progress = GigaAMTranscriptProgress()
                     var transcript = ""
                     let finished = try GigaAMAdaptivePolicy.transcribe(
                         audio.samples,
+                        progressIsObservable: onProgress != nil,
                         recognize: accelerated.value,
                         publish: { raw in
                             let text = GigaAMVocabulary.normalizeSpacing(raw)
                             transcript = progress.append(progress.continuing(text))
-                            guard onProgress(transcript) else { throw CancellationError() }
+                            if onProgress?(transcript) == false { throw CancellationError() }
                         },
                         failed: { adaptivePreparation.reject(accelerated) }
                     )
@@ -251,13 +258,16 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
                         return PluginTranscriptionResult(text: transcript, detectedLanguage: detected)
                     }
                 }
+                // Retry from the start without carrying over the accelerated draft.
+                let progress = GigaAMTranscriptProgress()
                 return try await PluginAudioChunking.transcribe(
                     audio, maximumChunkDuration: GigaAMRuntime.maximumChunkDuration
                 ) { chunk in
                     try Task.checkCancellation()
                     let text = progress.continuing(try runtime.transcribe(chunk.samples, language: language))
                     try Task.checkCancellation()
-                    guard onProgress(progress.append(text)) else { throw CancellationError() }
+                    let transcript = progress.append(text)
+                    if onProgress?(transcript) == false { throw CancellationError() }
                     return PluginTranscriptionResult(text: text, detectedLanguage: detected)
                 }
             } catch let error as CancellationError {
@@ -882,10 +892,10 @@ private struct GigaAMSettingsView: View {
                 .fontWeight(.medium)
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("When GigaAM is used for preview, it rechecks up to the last 10 seconds about every 3 seconds. The draft can change. After you stop, GigaAM transcribes the full recording.", bundle: bundle)
+                Text("GigaAM does not support streaming recognition. When selected as the preview engine in TypeWhisper, it reprocesses up to the last 10 seconds of audio about every 3 seconds. The preview may change. The selected dictation engine produces the final transcript after recording.", bundle: bundle)
                 Text("Hide the draft in Appearance → Indicator → Show live transcript preview. If you do not see the preview setting, choose an indicator style that shows text.", bundle: bundle)
 #if !APPSTORE
-                Text("If draft text appears in Telegram or another app, turn off Advanced → Recording → Show live transcript in the active text field. You can leave the indicator preview on. Your final text is still inserted when you stop.", bundle: bundle)
+                Text("To insert only the final transcript, turn off Advanced → Recording → Show live transcript in the active text field in TypeWhisper. The indicator preview is independent and can stay enabled.", bundle: bundle)
 #endif
             }
             .font(.caption)

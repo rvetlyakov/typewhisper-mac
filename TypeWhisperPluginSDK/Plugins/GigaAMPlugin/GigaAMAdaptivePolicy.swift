@@ -54,9 +54,10 @@ enum GigaAMAdaptivePolicy {
         return ranges
     }
 
-    /// Return false only if the caller can still fall back without replaying visible progress.
+    /// Return false only if the caller can retry the audio without replaying observed progress.
     static func transcribe(
         _ samples: [Float],
+        progressIsObservable: Bool = true,
         recognize: (ArraySlice<Float>) throws -> String,
         publish: (String) throws -> Void,
         failed: () -> Void
@@ -78,7 +79,7 @@ enum GigaAMAdaptivePolicy {
             }
             try Task.checkCancellation()
             try publish(text)
-            published = published || !text.isEmpty
+            published = published || (progressIsObservable && !text.isEmpty)
         }
         return true
     }

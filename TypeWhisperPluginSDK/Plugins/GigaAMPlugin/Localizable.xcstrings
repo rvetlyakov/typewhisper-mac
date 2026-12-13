@@ -103,36 +103,36 @@
         }
       }
     },
-    "When GigaAM is used for preview, it rechecks up to the last 10 seconds about every 3 seconds. The draft can change. After you stop, GigaAM transcribes the full recording.": {
+    "GigaAM does not support streaming recognition. When selected as the preview engine in TypeWhisper, it reprocesses up to the last 10 seconds of audio about every 3 seconds. The preview may change. The selected dictation engine produces the final transcript after recording.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wenn GigaAM für die Vorschau verwendet wird, prüft es etwa alle 3 Sekunden bis zu 10 Sekunden der letzten Aufnahme erneut. Der Entwurf kann sich ändern. Nach dem Stopp transkribiert GigaAM die gesamte Aufnahme."
+            "value": "GigaAM unterstützt keine Streaming-Spracherkennung. Als Vorschau-Engine von TypeWhisper verarbeitet es etwa alle 3 Sekunden bis zu 10 Sekunden der neuesten Aufnahme erneut. Die Vorschau kann sich ändern. Nach der Aufnahme erstellt die gewählte Diktat-Engine das endgültige Transkript."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cuando GigaAM genera la vista previa, vuelve a procesar hasta los últimos 10 segundos aproximadamente cada 3 segundos. El borrador puede cambiar. Al detener la grabación, GigaAM la transcribe completa."
+            "value": "GigaAM no admite el reconocimiento en continuo. Si se selecciona como motor de vista previa en TypeWhisper, vuelve a procesar hasta los últimos 10 segundos de audio aproximadamente cada 3 segundos. La vista previa puede cambiar. El motor de dictado seleccionado genera la transcripción final al terminar la grabación."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "プレビューにGigaAMを使う場合、約3秒ごとに直近の最大10秒分を認識し直します。途中のテキストは変わることがあります。録音を止めると、GigaAMは録音全体を文字起こしします。"
+            "value": "GigaAMはストリーミング音声認識に対応していません。TypeWhisperでプレビューエンジンに選ぶと、約3秒ごとに直近の最大10秒分の音声を処理し直します。プレビューは変わることがあります。録音後の確定テキストは、選択したディクテーションエンジンが生成します。"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Если для предпросмотра выбран GigaAM, он примерно каждые 3 секунды заново распознаёт до 10 последних секунд записи. Черновик может меняться. После остановки GigaAM распознаёт всю запись."
+            "value": "GigaAM не поддерживает потоковое распознавание. Если в TypeWhisper он выбран для предпросмотра, примерно каждые 3 секунды заново обрабатываются до 10 последних секунд записи. Предварительный текст может меняться. Итоговую расшифровку после остановки записи создаёт выбранный движок диктовки."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "使用 GigaAM 进行预览时，它大约每 3 秒重新识别最近最多 10 秒的录音。草稿可能变化。停止录音后，GigaAM 会转录整段录音。"
+            "value": "GigaAM 不支持流式识别。在 TypeWhisper 中选为预览引擎时，它大约每 3 秒重新处理最近最多 10 秒的音频。预览文本可能变化。录音结束后，所选的听写引擎生成最终转录。"
           }
         }
       }
@@ -171,36 +171,36 @@
         }
       }
     },
-    "If draft text appears in Telegram or another app, turn off Advanced → Recording → Show live transcript in the active text field. You can leave the indicator preview on. Your final text is still inserted when you stop.": {
+    "To insert only the final transcript, turn off Advanced → Recording → Show live transcript in the active text field in TypeWhisper. The indicator preview is independent and can stay enabled.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wenn Entwurfstext in Telegram oder einer anderen App erscheint, deaktivieren Sie Erweitert → Aufnahme → Live-Transkript im aktiven Textfeld anzeigen. Die Vorschau im Indikator kann anbleiben. Der endgültige Text wird nach dem Stopp weiterhin eingefügt."
+            "value": "Wenn nur das endgültige Transkript eingefügt werden soll, deaktivieren Sie in TypeWhisper Erweitert → Aufnahme → Live-Transkript im aktiven Textfeld anzeigen. Die Vorschau im Indikator lässt sich unabhängig davon eingeschaltet lassen."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Si el borrador aparece en Telegram u otra aplicación, desactiva Avanzado → Grabación → Mostrar la transcripción en vivo en el campo de texto activo. Puedes mantener activada la vista previa en el indicador. El texto final se seguirá insertando al detener la grabación."
+            "value": "Para insertar solo la transcripción final, desactiva Avanzado → Grabación → Mostrar la transcripción en vivo en el campo de texto activo en TypeWhisper. La vista previa del indicador es independiente y puede mantenerse activada."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "途中のテキストがTelegramなどに入る場合は「詳細 → 録音 → アクティブなテキストフィールドにライブ文字起こしを表示」をオフにします。インジケーターのプレビューはオンのままでも構いません。停止後は引き続き確定したテキストが挿入されます。"
+            "value": "確定したテキストだけを挿入するには、TypeWhisperの「詳細 → 録音 → アクティブなテキストフィールドにライブ文字起こしを表示」をオフにします。インジケーターのプレビューは別の設定で、オンのままにできます。"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Если черновик появляется в Telegram или другом приложении, выключите «Дополнительно → Запись → Показывать расшифровку в реальном времени в активном текстовом поле». Предпросмотр в индикаторе можно оставить. Итоговый текст по-прежнему вставится после остановки записи."
+            "value": "Чтобы в поле ввода вставлялась только итоговая расшифровка, выключите в TypeWhisper «Дополнительно → Запись → Показывать расшифровку в реальном времени в активном текстовом поле». Предпросмотр в индикаторе настраивается отдельно и может оставаться включённым."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "如果草稿出现在 Telegram 或其他应用中，请关闭“高级 → 录音 → 在当前文本字段中显示实时转录”。可以保留指示器预览。录音停止后仍会插入最终文本。"
+            "value": "如果只希望插入最终转录，请在 TypeWhisper 中关闭“高级 → 录音 → 在当前文本字段中显示实时转录”。指示器预览可独立保持开启。"
           }
         }
       }
