@@ -91,7 +91,32 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
     var providerDisplayName: String { "GigaAM" }
 
     var isConfigured: Bool {
-        runtime != nil && loadedModelId != nil
+        activationLock.withLock { runtime != nil && loadedModelId != nil }
+    }
+
+    /// Older hosts use the same unload selector for timers and explicit commands.
+    /// Only expose the override when the host can distinguish them.
+    var supportsModelRetention: Bool {
+        activationLock.withLock {
+            (host as? NSObjectProtocol)?.responds(to: NSSelectorFromString("keepsModelLoaded")) == true
+        }
+    }
+
+    private static let retentionKey = "typeWhisper.keepModelLoaded"
+
+    var keepModelLoaded: Bool {
+        get { activationLock.withLock { host?.userDefault(forKey: Self.retentionKey) as? Bool ?? false } }
+        set {
+            activationLock.withLock {
+                guard let host, supportsModelRetention, newValue != keepModelLoaded else { return }
+                host.setUserDefault(newValue ? true : nil, forKey: Self.retentionKey)
+                if newValue, host.shouldRestoreLoadedModelsPassively, !isConfigured {
+                    requestPassiveModelRestore()
+                }
+                // Cancel or re-arm the host's idle timer even for a loaded model.
+                host.notifyCapabilitiesChanged()
+            }
+        }
     }
 
     var shouldRestoreLoadedModelsPassively: Bool {
@@ -288,6 +313,8 @@ extension GigaAMPlugin {
             try activationLock.withLock {
                 try Task.checkCancellation()
                 guard generation == activationID, host != nil else { throw CancellationError() }
+                // Settings can replace the model without first calling selectModel.
+                adaptivePreparation.reset()
                 runtime = nil
                 loadedModelId = nil
             }
@@ -531,6 +558,7 @@ extension GigaAMPlugin {
         }
     }
 
+    @MainActor
     var settingsView: AnyView? {
         AnyView(GigaAMSettingsView(plugin: self))
     }
@@ -654,6 +682,7 @@ private struct GigaAMSettingsView: View {
     @State private var modelState: GigaAMModelState = .notLoaded
     @State private var isPolling = false
     @State private var onDemandModelId: String?
+    @State private var keepModelLoaded = false
     @State private var hfTokenInput = ""
     @State private var showHfToken = false
     @State private var isValidatingToken = false
@@ -697,6 +726,22 @@ private struct GigaAMSettingsView: View {
                 }
             }
 
+            if plugin.supportsModelRetention {
+                Picker(selection: Binding(
+                    get: { keepModelLoaded },
+                    set: { value in
+                        plugin.keepModelLoaded = value
+                        keepModelLoaded = plugin.keepModelLoaded
+                        onDemandModelId = plugin.modelIdLoadedOnDemand
+                    }
+                )) {
+                    Text("Follow TypeWhisper", bundle: bundle).tag(false)
+                    Text("Never unload GigaAM", bundle: bundle).tag(true)
+                } label: {
+                    Text("Model auto-unload", bundle: bundle)
+                }
+            }
+
             if case .error(let message) = modelState {
                 HStack(spacing: 4) {
                     Image(systemName: "exclamationmark.triangle.fill")
@@ -711,6 +756,7 @@ private struct GigaAMSettingsView: View {
         .padding()
         .onAppear {
             modelState = plugin.modelState
+            keepModelLoaded = plugin.keepModelLoaded
             onDemandModelId = plugin.modelIdLoadedOnDemand
             if let token = plugin._hfToken, !token.isEmpty {
                 hfTokenInput = token

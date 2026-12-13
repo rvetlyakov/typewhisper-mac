@@ -82,7 +82,7 @@ This optional backend is limited to GigaAM v4 RNN-T on Apple Silicon and macOS
 15 or newer in the direct distribution. The plugin still loads the ordinary
 ONNX model first. v3, Multilingual v2, macOS 14 and the Mac App Store edition
 use the existing ONNX path. There is no model download, model-ID change,
-window setting, layout change or live streaming in this implementation.
+window setting or live streaming in this implementation.
 
 After a v4 model loads, the plugin checks for an explicitly installed
 [Adaptive Core ML asset](https://huggingface.co/ilsvls/gigaam-v4-adaptive-coreml/tree/3b72964e23eeddb149db128a3b7c90d08d307ffd).
@@ -92,14 +92,27 @@ the host inference gate. Both must be ready before requests take the Core ML
 path. A compiled graph that fails to load or warm is replaced from the validated
 source once; failure of that retry leaves local ONNX active. An inference error
 can fall back to ONNX until the first nonempty transcript is published. Model
-unload invalidates pending preparation. The host's existing auto-unload
-preference still owns residency (10 minutes of inactivity by default). No
-periodic inference is used to keep the graph alive; the compiled disk cache is
-kept across model unload.
+unload invalidates pending preparation. The compiled disk cache survives unload.
+
+### Model residency
+
+In the GigaAM settings, **Model auto-unload** defaults to **Follow TypeWhisper**
+(10 minutes of inactivity unless changed). **Never unload GigaAM** overrides
+only the idle timer for this plugin, including the host's immediate policy.
+Changing back re-arms the host timer. Older hosts without this capability hide
+the control. The setting does not affect the other transcription or LLM plugins.
+
+When GigaAM is the selected engine, opting in also restores the last loaded
+model from local files at launch or when enabled. No background downloads or
+periodic predictions are needed. Both v4 Core ML functions warm once per model
+load if the asset is installed. A request that arrives before preparation
+finishes still uses ONNX. Pinning does not block explicit unload, deletion,
+model replacement or plugin deactivation.
 
 The accelerator preserves the whole input, cuts long recordings at quiet
-points within a maximum 9.8-second window, and selects the smallest function
-that fits the actual feature count. GigaAM v4 E2E decoding uses compatible
+points in the second half of a 9.8-second window (4.9–9.8 s), and selects the
+smallest function that fits the actual feature count. Shorter inputs are never
+split to fill a profile. GigaAM v4 E2E decoding uses compatible
 FP32 head weights and a native Swift frontend/decoder with Accelerate. VAD,
 larger encoder profiles and GPU execution are not enabled in the plugin.
 

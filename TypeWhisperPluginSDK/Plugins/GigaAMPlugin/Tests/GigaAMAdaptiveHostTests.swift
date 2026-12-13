@@ -5,7 +5,37 @@ import TypeWhisperPluginSDKTesting
 import XCTest
 @testable import GigaAMPlugin
 
+// The host provides this optional selector without adding a v1 SDK dependency.
+extension PluginTestHostServices {
+    @objc var keepsModelLoaded: Bool { userDefault(forKey: "typeWhisper.keepModelLoaded") as? Bool ?? false }
+}
+
 final class GigaAMAdaptiveHostTests: XCTestCase {
+    func testRetentionIsOptInPersistsAcrossActivationsAndNotifiesOnlyOnChange() throws {
+        let host = try PluginTestHostServices(shouldRestoreLoadedModelsPassively: false,
+                                             modelDownloadRefusal: "No network during test")
+        let plugin = GigaAMPlugin()
+        plugin.activate(host: host)
+        XCTAssertTrue(plugin.supportsModelRetention)
+        XCTAssertFalse(plugin.keepModelLoaded)
+        plugin.keepModelLoaded = true
+        plugin.keepModelLoaded = true
+        XCTAssertEqual(host.capabilitiesChangedCount, 1)
+        XCTAssertTrue(host.keepsModelLoaded)
+        XCTAssertFalse(plugin.shouldRestoreLoadedModelsPassively, "The host still gates engine selection")
+        plugin.deactivate()
+        XCTAssertFalse(plugin.supportsModelRetention)
+
+        let next = GigaAMPlugin()
+        next.activate(host: host)
+        defer { next.deactivate() }
+        XCTAssertTrue(next.keepModelLoaded)
+        next.keepModelLoaded = false
+        XCTAssertNil(host.userDefault(forKey: "typeWhisper.keepModelLoaded"))
+        XCTAssertEqual(host.capabilitiesChangedCount, 2)
+        XCTAssertNil(host.userDefault(forKey: "loadedModel"))
+    }
+
     @MainActor
     func testRealV4PluginUsesOptionalBackendAndRespectsUnload() async throws {
         #if !APPSTORE && arch(arm64)
@@ -72,6 +102,22 @@ final class GigaAMAdaptiveHostTests: XCTestCase {
         XCTAssertFalse(plugin.isConfigured)
         XCTAssertFalse(afterUnload)
         XCTAssertEqual(host.userDefault(forKey: "loadedModel") as? String, modelID)
+
+        // Simulate the selected engine becoming eligible while the global timer is still enabled.
+        host.shouldRestoreLoadedModelsPassively = true
+        plugin.keepModelLoaded = true
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+        while !plugin.isConfigured, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertTrue(plugin.isConfigured)
+        let warmedAgain = await plugin.waitForAdaptivePreparation()
+        XCTAssertTrue(warmedAgain)
+        plugin.triggerAutoUnload() // Also used for explicit unload requests, even when retained.
+        XCTAssertFalse(plugin.isConfigured)
+        let reset = await plugin.waitForAdaptivePreparation()
+        XCTAssertFalse(reset)
+        XCTAssertTrue(host.keepsModelLoaded)
         #else
         throw XCTSkip("The opt-in backend is not part of this distribution")
         #endif

@@ -16,6 +16,9 @@ final class GigaAMAdaptiveTests: XCTestCase {
             let localized = try XCTUnwrap(Bundle(path: path), code)
             let descriptionText = localized.localizedString(forKey: description, value: nil, table: nil)
             let errorText = localized.localizedString(forKey: error, value: nil, table: nil)
+            for key in ["Model auto-unload", "Follow TypeWhisper", "Never unload GigaAM"] {
+                XCTAssertNotEqual(localized.localizedString(forKey: key, value: nil, table: nil), key, code)
+            }
             XCTAssertNotEqual(descriptionText, description, code)
             XCTAssertNotEqual(errorText, error, code)
             XCTAssertTrue(errorText.contains("%@"), code)
@@ -35,6 +38,15 @@ final class GigaAMAdaptiveTests: XCTestCase {
     func testShortRecordingDoesNotWaitForMaximum() throws {
         XCTAssertEqual(try GigaAMAdaptivePolicy.ranges(in: [Float](repeating: 0, count: 8_000)), [0..<8_000])
         XCTAssertEqual(try GigaAMAdaptivePolicy.ranges(in: []), [])
+    }
+
+    func testQuietCutIncludesTheSecondHalfOfTheWindowButNeverCutsShortAudio() throws {
+        var samples = [Float](repeating: 0.5, count: GigaAMAdaptivePolicy.maximumSamples)
+        // A 100 ms pause at 5.2 s, outside the old 6.66–9.8 s search interval.
+        samples.replaceSubrange(82_400..<84_000, with: [Float](repeating: 0, count: 1_600))
+        XCTAssertEqual(try GigaAMAdaptivePolicy.ranges(in: samples), [0..<samples.count])
+        samples.append(0.5)
+        XCTAssertEqual(try GigaAMAdaptivePolicy.ranges(in: samples), [0..<83_200, 83_200..<samples.count])
     }
 
     func testLongRecordingUsesQuietBoundaryWithoutGapsOrOverlap() throws {

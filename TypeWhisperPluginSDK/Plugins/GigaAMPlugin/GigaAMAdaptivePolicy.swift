@@ -26,14 +26,14 @@ enum GigaAMAdaptivePolicy {
     }
 
     /// Keep all samples. For long dictations, compare 100 ms of energy around
-    /// candidates in the last 32% of each window, on the 10 ms feature grid.
+    /// candidates in the second half of each window, on the 10 ms feature grid.
     static func ranges(in samples: [Float]) throws -> [Range<Int>] {
         var ranges: [Range<Int>] = []
         var start = 0
         while samples.count - start > maximumSamples {
             try Task.checkCancellation()
             let latest = start + maximumSamples
-            let earliest = start + 106_624
+            let earliest = start + maximumSamples / 2
             var boundary = earliest
             var quietest = Float.infinity
             for candidate in stride(from: earliest, through: latest, by: hop) {
