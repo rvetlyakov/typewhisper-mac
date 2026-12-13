@@ -791,20 +791,10 @@ private struct GigaAMSettingsView: View {
             processingSection
 
             if plugin.supportsModelRetention {
-                Picker(selection: Binding(
-                    get: { keepModelLoaded },
-                    set: { value in
-                        plugin.keepModelLoaded = value
-                        keepModelLoaded = plugin.keepModelLoaded
-                        onDemandModelId = plugin.modelIdLoadedOnDemand
-                    }
-                )) {
-                    Text("Follow TypeWhisper", bundle: bundle).tag(false)
-                    Text("Never unload GigaAM", bundle: bundle).tag(true)
-                } label: {
-                    Text("Model auto-unload", bundle: bundle)
-                }
+                retentionSection
             }
+
+            previewHelp
 
             if case .error(let message) = modelState {
                 HStack(spacing: 4) {
@@ -852,6 +842,55 @@ private struct GigaAMSettingsView: View {
             if newValue.trimmingCharacters(in: .whitespacesAndNewlines) != storedHfToken {
                 tokenValidationResult = nil
             }
+        }
+    }
+
+    private var retentionSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Picker(selection: Binding(
+                get: { keepModelLoaded },
+                set: { value in
+                    plugin.keepModelLoaded = value
+                    keepModelLoaded = plugin.keepModelLoaded
+                    onDemandModelId = plugin.modelIdLoadedOnDemand
+                }
+            )) {
+                Text("Follow TypeWhisper", bundle: bundle).tag(false)
+                Text("Never unload GigaAM", bundle: bundle).tag(true)
+            } label: {
+                Text("Model auto-unload", bundle: bundle)
+            }
+
+            Text("Follow TypeWhisper frees memory after its idle timeout (10 minutes by default). Never unload GigaAM keeps the selected model ready between recordings while TypeWhisper is open.", bundle: bundle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if processingStatus.mode != nil {
+                Text("For faster repeated dictation, choose Neural Engine and Never unload GigaAM. Core ML warms up when the model loads; recognition can use the CPU until it is ready. In one M3 Pro test, the idle process with the warmed model used about 310 MiB of physical memory. Usage varies by Mac.", bundle: bundle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var previewHelp: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Preview and live insertion", bundle: bundle)
+                .font(.subheadline)
+                .fontWeight(.medium)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("When GigaAM is used for preview, it rechecks up to the last 10 seconds about every 3 seconds. The draft can change. After you stop, GigaAM transcribes the full recording.", bundle: bundle)
+                Text("Hide the draft in Appearance → Indicator → Show live transcript preview. If you do not see the preview setting, choose an indicator style that shows text.", bundle: bundle)
+#if !APPSTORE
+                Text("If draft text appears in Telegram or another app, turn off Advanced → Recording → Show live transcript in the active text field. You can leave the indicator preview on. Your final text is still inserted when you stop.", bundle: bundle)
+#endif
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 

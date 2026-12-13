@@ -125,6 +125,13 @@ warm once per model load if the asset is installed. A request that arrives befor
 finishes still uses ONNX. Pinning does not block explicit unload, deletion,
 model replacement or plugin deactivation.
 
+In one isolated M3 Pro test host, the whole process with both ONNX and the
+warmed Core ML model resident used 308 MiB of physical footprint after 15 s
+of idle time (658 MiB RSS, a different metric). That is not the extra
+memory charged to the full TypeWhisper app or a guarantee on other Macs.
+Choose **Neural Engine** with **Never unload GigaAM** for frequent dictation,
+or **Follow TypeWhisper** if reclaiming idle memory matters more.
+
 The accelerator preserves the whole input, cuts long recordings at quiet
 points in the second half of a 9.8-second window (4.9–9.8 s), and selects the
 smallest function that fits the actual feature count. Shorter inputs are never
@@ -144,7 +151,10 @@ overlay. **Advanced → Recording → Show live transcript in the active text
 field** is independent: when enabled, it also writes partial text into the
 active field, including chat composers. To see the draft without putting it
 in the editor, turn off the active-field option and leave preview enabled.
-Neither setting changes whether GigaAM processes audio on CPU or in Core ML.
+If the preview switch is not shown, choose an indicator style that displays
+text. To see no drafts at all, turn off both switches. The active-field
+switch is unavailable in the App Store build. Neither setting changes the
+backend or prevents the final transcription after you stop.
 
 ### Install and remove the accelerator in a development build
 

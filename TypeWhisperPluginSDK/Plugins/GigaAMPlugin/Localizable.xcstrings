@@ -1,6 +1,210 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Follow TypeWhisper frees memory after its idle timeout (10 minutes by default). Never unload GigaAM keeps the selected model ready between recordings while TypeWhisper is open.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wie in TypeWhisper gibt Speicher nach der eingestellten Leerlaufzeit frei (standardmäßig 10 Minuten). GigaAM nie entladen hält das gewählte Modell zwischen Aufnahmen bereit, solange TypeWhisper geöffnet ist."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Según TypeWhisper libera memoria tras el tiempo de inactividad configurado (10 minutos por defecto). No descargar nunca GigaAM de la memoria mantiene listo el modelo seleccionado entre grabaciones mientras TypeWhisper está abierto."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「TypeWhisperの設定に従う」は、設定した無操作時間（デフォルトは10分）が過ぎるとメモリを解放します。「GigaAMを常にメモリに保持」は、TypeWhisperを開いている間、録音の合間も選択したモデルを使える状態に保ちます。"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "«Как в TypeWhisper» освобождает память после периода бездействия (по умолчанию 10 минут). «Не выгружать GigaAM» держит выбранную модель наготове между записями, пока TypeWhisper открыт."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“遵循 TypeWhisper 设置”会在设定的闲置时间后释放内存（默认为 10 分钟）。“始终将 GigaAM 保留在内存中”会在 TypeWhisper 打开期间让所选模型在录音间隔中保持就绪。"
+          }
+        }
+      }
+    },
+    "For faster repeated dictation, choose Neural Engine and Never unload GigaAM. Core ML warms up when the model loads; recognition can use the CPU until it is ready. In one M3 Pro test, the idle process with the warmed model used about 310 MiB of physical memory. Usage varies by Mac.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Für schnelleres wiederholtes Diktieren wählen Sie Neural Engine und GigaAM nie entladen. Core ML wird beim Laden des Modells vorbereitet. Bis dahin kann die CPU die Erkennung übernehmen. In einem Test auf einem M3 Pro belegte der inaktive Prozess mit vorbereitetem Modell etwa 310 MiB physischen Speicher. Der Verbrauch variiert je nach Mac."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Para dictar más rápido varias veces seguidas, elige Neural Engine y No descargar nunca GigaAM de la memoria. Core ML se prepara al cargar el modelo; hasta entonces, el reconocimiento puede usar la CPU. En una prueba con un M3 Pro, el proceso inactivo con el modelo preparado usó unos 310 MiB de memoria física. El consumo varía según el Mac."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "繰り返し音声入力をすばやく行うには、Neural Engineと「GigaAMを常にメモリに保持」を選びます。モデルを読み込むとCore MLの準備が始まり、準備が終わるまではCPUで認識することがあります。M3 Proでの測定例では、準備済みのモデルを保持した待機中のプロセスが約310 MiBの物理メモリを使用しました。使用量はMacによって異なります。"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Если часто диктуете, выберите Neural Engine и «Не выгружать GigaAM», чтобы распознавание начиналось быстрее. Core ML прогревается при загрузке модели; до готовности распознавание может идти на CPU. В одном замере на M3 Pro процесс с прогретой моделью в простое занимал около 310 МиБ физической памяти. Расход зависит от Mac."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "若想加快连续多次听写，请选择 Neural Engine 和“始终将 GigaAM 保留在内存中”。Core ML 会在加载模型时进行预热；就绪前，识别可能使用 CPU。在一次 M3 Pro 测试中，持有已预热模型的空闲进程占用了约 310 MiB 物理内存。内存占用因 Mac 而异。"
+          }
+        }
+      }
+    },
+    "Preview and live insertion": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vorschau und Live-Einfügen"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vista previa e inserción en vivo"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プレビューとリアルタイム入力"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Предпросмотр и вставка во время диктовки"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预览和实时插入"
+          }
+        }
+      }
+    },
+    "When GigaAM is used for preview, it rechecks up to the last 10 seconds about every 3 seconds. The draft can change. After you stop, GigaAM transcribes the full recording.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wenn GigaAM für die Vorschau verwendet wird, prüft es etwa alle 3 Sekunden bis zu 10 Sekunden der letzten Aufnahme erneut. Der Entwurf kann sich ändern. Nach dem Stopp transkribiert GigaAM die gesamte Aufnahme."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cuando GigaAM genera la vista previa, vuelve a procesar hasta los últimos 10 segundos aproximadamente cada 3 segundos. El borrador puede cambiar. Al detener la grabación, GigaAM la transcribe completa."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プレビューにGigaAMを使う場合、約3秒ごとに直近の最大10秒分を認識し直します。途中のテキストは変わることがあります。録音を止めると、GigaAMは録音全体を文字起こしします。"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Если для предпросмотра выбран GigaAM, он примерно каждые 3 секунды заново распознаёт до 10 последних секунд записи. Черновик может меняться. После остановки GigaAM распознаёт всю запись."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 GigaAM 进行预览时，它大约每 3 秒重新识别最近最多 10 秒的录音。草稿可能变化。停止录音后，GigaAM 会转录整段录音。"
+          }
+        }
+      }
+    },
+    "Hide the draft in Appearance → Indicator → Show live transcript preview. If you do not see the preview setting, choose an indicator style that shows text.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Blenden Sie den Entwurf unter Darstellung → Indikator → Live-Transkriptionsvorschau anzeigen aus. Falls die Option fehlt, wählen Sie einen Indikatorstil, der Text anzeigt."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Oculta el borrador en Apariencia → Indicador → Mostrar la vista previa de la transcripción en vivo. Si no ves esa opción, elige un estilo de indicador que muestre texto."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "途中のテキストを隠すには「外観 → インジケーター → ライブ文字起こしのプレビューを表示」をオフにします。設定が見つからない場合は、テキストを表示するインジケーターのスタイルを選びます。"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Чтобы скрыть черновик, выключите «Оформление → Индикатор → Показывать предпросмотр расшифровки в реальном времени». Если переключателя нет, выберите стиль индикатора с текстом."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在“外观 → 指示器 → 显示实时转录预览”中关闭草稿显示。如果没有预览设置，请选择支持显示文本的指示器样式。"
+          }
+        }
+      }
+    },
+    "If draft text appears in Telegram or another app, turn off Advanced → Recording → Show live transcript in the active text field. You can leave the indicator preview on. Your final text is still inserted when you stop.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wenn Entwurfstext in Telegram oder einer anderen App erscheint, deaktivieren Sie Erweitert → Aufnahme → Live-Transkript im aktiven Textfeld anzeigen. Die Vorschau im Indikator kann anbleiben. Der endgültige Text wird nach dem Stopp weiterhin eingefügt."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Si el borrador aparece en Telegram u otra aplicación, desactiva Avanzado → Grabación → Mostrar la transcripción en vivo en el campo de texto activo. Puedes mantener activada la vista previa en el indicador. El texto final se seguirá insertando al detener la grabación."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "途中のテキストがTelegramなどに入る場合は「詳細 → 録音 → アクティブなテキストフィールドにライブ文字起こしを表示」をオフにします。インジケーターのプレビューはオンのままでも構いません。停止後は引き続き確定したテキストが挿入されます。"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Если черновик появляется в Telegram или другом приложении, выключите «Дополнительно → Запись → Показывать расшифровку в реальном времени в активном текстовом поле». Предпросмотр в индикаторе можно оставить. Итоговый текст по-прежнему вставится после остановки записи."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "如果草稿出现在 Telegram 或其他应用中，请关闭“高级 → 录音 → 在当前文本字段中显示实时转录”。可以保留指示器预览。录音停止后仍会插入最终文本。"
+          }
+        }
+      }
+    },
     "Speech recognition": {
       "localizations": {
         "de": {

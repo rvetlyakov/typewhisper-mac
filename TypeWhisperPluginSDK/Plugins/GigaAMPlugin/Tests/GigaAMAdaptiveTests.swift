@@ -25,7 +25,13 @@ final class GigaAMAdaptiveTests: XCTestCase {
                 "The optional Core ML model is not installed. Using the CPU.",
                 "Preparing Core ML. Recognition uses the CPU until it is ready.",
                 "Core ML is ready. It can use the Neural Engine for the encoder. Other steps use the CPU.",
-                "Core ML failed. Using the CPU. Switch to CPU and back to retry."
+                "Core ML failed. Using the CPU. Switch to CPU and back to retry.",
+                "Follow TypeWhisper frees memory after its idle timeout (10 minutes by default). Never unload GigaAM keeps the selected model ready between recordings while TypeWhisper is open.",
+                "For faster repeated dictation, choose Neural Engine and Never unload GigaAM. Core ML warms up when the model loads; recognition can use the CPU until it is ready. In one M3 Pro test, the idle process with the warmed model used about 310 MiB of physical memory. Usage varies by Mac.",
+                "Preview and live insertion",
+                "When GigaAM is used for preview, it rechecks up to the last 10 seconds about every 3 seconds. The draft can change. After you stop, GigaAM transcribes the full recording.",
+                "Hide the draft in Appearance → Indicator → Show live transcript preview. If you do not see the preview setting, choose an indicator style that shows text.",
+                "If draft text appears in Telegram or another app, turn off Advanced → Recording → Show live transcript in the active text field. You can leave the indicator preview on. Your final text is still inserted when you stop."
             ] {
                 XCTAssertNotEqual(localized.localizedString(forKey: key, value: nil, table: nil), key, code)
             }
