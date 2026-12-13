@@ -61,6 +61,7 @@ final class GigaAMAdaptiveRuntime: @unchecked Sendable {
             }
         }
 
+        try Task.checkCancellation()
         let compiled = try await MLModel.compileModel(at: source)
         defer { try? manager.removeItem(at: compiled) }
         try cachePublication.withLock {
@@ -85,6 +86,8 @@ final class GigaAMAdaptiveRuntime: @unchecked Sendable {
             configuration.functionName = profile.functionName
             configuration.computeUnits = .cpuAndNeuralEngine
             let model = try await MLModel.load(contentsOf: destination, configuration: configuration)
+            // Core ML may finish loading after the user has switched to CPU.
+            try Task.checkCancellation()
             let frames = profile == .short ? 100 : 600
             _ = try predict([Float](repeating: 0, count: GigaAMAdaptivePolicy.melBins * frames),
                             frames: frames, profile: profile, model: model)

@@ -29,6 +29,7 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
 
     // Type erasure at the property keeps the plugin loadable on macOS 14.
     private let adaptivePreparation = GigaAMAdaptivePreparation<@Sendable (ArraySlice<Float>) throws -> String>()
+    private var _processingMode = GigaAMProcessingMode.neuralEngine
 
     private let passiveRestoreController = PluginPassiveModelRestoreController()
     let modelLoadGate = PluginLocalInferenceGate()
@@ -59,6 +60,9 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
             activationID = UUID()
             adaptivePreparation.reset()
             self.host = host
+            // Preserve automatic acceleration for existing installations with the optional asset.
+            _processingMode = (host.userDefault(forKey: "processingMode") as? String)
+                .flatMap(GigaAMProcessingMode.init(rawValue:)) ?? .neuralEngine
             _selectedModelId = host.userDefault(forKey: "selectedModel") as? String
                 ?? Self.availableModels.first?.id
             _hfToken = PluginHuggingFaceTokenHelper.loadToken(from: host)
@@ -220,8 +224,9 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
         onProgress: @Sendable @escaping (String) -> Bool
     ) async throws -> PluginTranscriptionResult {
         try await PluginLocalInferenceGate.shared.withLock { [self] in
+            // Keep this request on the same backend across chunks, even if the user switches.
             let (runtime, accelerated) = activationLock.withLock {
-                (runtime, runtime?.files == .v4 ? adaptivePreparation.ready : nil)
+                (runtime, _processingMode == .neuralEngine && runtime?.files == .v4 ? adaptivePreparation.ready : nil)
             }
             guard let runtime else { throw PluginTranscriptionError.notConfigured }
             guard !translate else {
@@ -390,12 +395,47 @@ extension GigaAMPlugin {
         gigaAMPluginBundle.url(forResource: "gigaam_v3_preprocessor", withExtension: "onnx")
     }
 
+    var processingMode: GigaAMProcessingMode {
+        get { activationLock.withLock { _processingMode } }
+        set {
+            activationLock.withLock {
+                guard let host, processingStatus.mode != nil, _processingMode != newValue else { return }
+                _processingMode = newValue
+                host.setUserDefault(newValue.rawValue, forKey: "processingMode")
+                // Invalidate only the optional graph. ONNX stays loaded for recognition and fallback.
+                adaptivePreparation.reset()
+                if newValue == .neuralEngine { triggerPrewarmModel() }
+            }
+        }
+    }
+
+    /// Readiness for the next request, not hardware telemetry for the last one.
+    var processingStatus: GigaAMProcessingStatus {
+        #if !APPSTORE && arch(arm64)
+        guard #available(macOS 15, *) else { return .unsupported }
+        return activationLock.withLock {
+            let files = runtime?.files ?? Self.availableModels.first { $0.id == _selectedModelId }?.files
+            guard files == .v4 else { return .otherModel }
+            guard _processingMode == .neuralEngine else { return .cpu }
+            guard runtime != nil else { return .unloaded }
+            switch adaptivePreparation.state {
+            case .idle: return .missingAssets
+            case .preparing: return .preparing
+            case .ready: return .ready
+            case .failed: return .fallback
+            }
+        }
+        #else
+        return .unsupported
+        #endif
+    }
+
     /// Optional host selector. Only an explicitly installed asset can enable this path.
     @objc func triggerPrewarmModel() {
         #if !APPSTORE && arch(arm64)
         guard #available(macOS 15, *) else { return }
         activationLock.withLock {
-            guard runtime?.files == .v4,
+            guard _processingMode == .neuralEngine, runtime?.files == .v4,
                   let directory = host?.pluginDataDirectory.appendingPathComponent("accelerators", isDirectory: true) else { return }
             let root = directory.appendingPathComponent(GigaAMAdaptiveAssets.directoryName, isDirectory: true)
             guard FileManager.default.fileExists(atPath: root.appendingPathComponent("runtime.json").path) else { return }
@@ -667,6 +707,22 @@ struct GigaAMModelDef: Identifiable {
     }
 }
 
+enum GigaAMProcessingMode: String, Sendable {
+    case cpu, neuralEngine
+}
+
+enum GigaAMProcessingStatus: Sendable {
+    case unsupported, otherModel, cpu, unloaded, missingAssets, preparing, ready, fallback
+
+    var mode: GigaAMProcessingMode? {
+        switch self {
+        case .unsupported, .otherModel: nil
+        case .cpu: .cpu
+        case .unloaded, .missingAssets, .preparing, .ready, .fallback: .neuralEngine
+        }
+    }
+}
+
 enum GigaAMModelState: Equatable {
     case notLoaded
     case loading
@@ -683,12 +739,18 @@ private struct GigaAMSettingsView: View {
     @State private var isPolling = false
     @State private var onDemandModelId: String?
     @State private var keepModelLoaded = false
+    @State private var processingStatus: GigaAMProcessingStatus
     @State private var hfTokenInput = ""
     @State private var showHfToken = false
     @State private var isValidatingToken = false
     @State private var tokenValidationResult: Bool?
 
     private let pollTimer = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+
+    init(plugin: GigaAMPlugin) {
+        self.plugin = plugin
+        _processingStatus = State(initialValue: plugin.processingStatus)
+    }
 
     private var trimmedHfTokenInput: String {
         hfTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -725,6 +787,8 @@ private struct GigaAMSettingsView: View {
                     modelRow(modelDef)
                 }
             }
+
+            processingSection
 
             if plugin.supportsModelRetention {
                 Picker(selection: Binding(
@@ -771,6 +835,7 @@ private struct GigaAMSettingsView: View {
             }
         }
         .onReceive(pollTimer) { _ in
+            processingStatus = plugin.processingStatus
             onDemandModelId = plugin.modelIdLoadedOnDemand
             guard isPolling else {
                 modelState = plugin.modelState
@@ -787,6 +852,51 @@ private struct GigaAMSettingsView: View {
             if newValue.trimmingCharacters(in: .whitespacesAndNewlines) != storedHfToken {
                 tokenValidationResult = nil
             }
+        }
+    }
+
+    private var processingSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let mode = processingStatus.mode {
+                Picker(selection: Binding(
+                    get: { mode },
+                    set: { value in
+                        plugin.processingMode = value
+                        processingStatus = plugin.processingStatus
+                    }
+                )) {
+                    Text(verbatim: "CPU").tag(GigaAMProcessingMode.cpu)
+                    Text(verbatim: "Neural Engine").tag(GigaAMProcessingMode.neuralEngine)
+                } label: {
+                    Text("Speech recognition", bundle: bundle)
+                }
+                .pickerStyle(.segmented)
+            }
+            processingExplanation
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder private var processingExplanation: some View {
+        switch processingStatus {
+        case .unsupported:
+            Text("This version of GigaAM supports CPU recognition only.", bundle: bundle)
+        case .otherModel:
+            Text("This model uses the CPU. Neural Engine acceleration is available for GigaAM v4 only.", bundle: bundle)
+        case .cpu:
+            Text("Uses only the CPU (ONNX). No Core ML warm-up is needed.", bundle: bundle)
+        case .unloaded:
+            Text("Core ML prepares when GigaAM v4 loads. Until then, recognition uses the CPU.", bundle: bundle)
+        case .missingAssets:
+            Text("The optional Core ML model is not installed. Using the CPU.", bundle: bundle)
+        case .preparing:
+            Text("Preparing Core ML. Recognition uses the CPU until it is ready.", bundle: bundle)
+        case .ready:
+            Text("Core ML is ready. It can use the Neural Engine for the encoder. Other steps use the CPU.", bundle: bundle)
+        case .fallback:
+            Text("Core ML failed. Using the CPU. Switch to CPU and back to retry.", bundle: bundle)
         }
     }
 

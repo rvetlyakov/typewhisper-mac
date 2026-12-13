@@ -1,6 +1,312 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Speech recognition": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Spracherkennung"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reconocimiento de voz"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "音声認識"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Распознавание речи"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "语音识别"
+          }
+        }
+      }
+    },
+    "This version of GigaAM supports CPU recognition only.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diese Version von GigaAM unterstützt die Spracherkennung nur auf der CPU."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esta versión de GigaAM solo admite el reconocimiento con la CPU."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このバージョンのGigaAMでは、音声認識にCPUのみを使用します。"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "В этой версии GigaAM распознавание работает только на CPU."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此版本的 GigaAM 仅支持使用 CPU 识别语音。"
+          }
+        }
+      }
+    },
+    "This model uses the CPU. Neural Engine acceleration is available for GigaAM v4 only.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dieses Modell nutzt die CPU. Nur GigaAM v4 unterstützt die Beschleunigung mit der Neural Engine."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Este modelo usa la CPU. La aceleración con Neural Engine solo está disponible para GigaAM v4."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このモデルはCPUを使用します。Neural Engineによる高速化に対応しているのはGigaAM v4のみです。"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Эта модель работает на CPU. Ускорение через Neural Engine доступно только для GigaAM v4."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此模型使用 CPU。只有 GigaAM v4 支持神经网络引擎加速。"
+          }
+        }
+      }
+    },
+    "Uses only the CPU (ONNX). No Core ML warm-up is needed.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verwendet nur die CPU (ONNX). Core ML muss nicht vorbereitet werden."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Solo se usa la CPU (ONNX). No hace falta preparar Core ML."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CPU（ONNX）のみを使用します。Core MLの準備は不要です。"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Распознавание идёт только на CPU через ONNX. Прогрев Core ML не нужен."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅使用 CPU（ONNX），无需预热 Core ML。"
+          }
+        }
+      }
+    },
+    "Core ML prepares when GigaAM v4 loads. Until then, recognition uses the CPU.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core ML wird beim Laden von GigaAM v4 vorbereitet. Bis dahin läuft die Erkennung auf der CPU."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core ML se prepara al cargar GigaAM v4. Hasta que esté listo, se usará la CPU."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GigaAM v4の読み込み時にCore MLを準備します。準備が完了するまではCPUで認識します。"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Прогрев Core ML начнётся при загрузке GigaAM v4. Пока он идёт, речь распознаёт CPU."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加载 GigaAM v4 时会预热 Core ML。预热完成前使用 CPU 识别语音。"
+          }
+        }
+      }
+    },
+    "The optional Core ML model is not installed. Using the CPU.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Das optionale Core ML-Modell ist nicht installiert. Die CPU wird verwendet."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "El modelo opcional de Core ML no está instalado. Se usa la CPU."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オプションのCore MLモデルがインストールされていないため、CPUを使用します。"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Дополнительная модель Core ML не установлена. Распознавание идёт на CPU."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未安装可选的 Core ML 模型，正在使用 CPU。"
+          }
+        }
+      }
+    },
+    "Preparing Core ML. Recognition uses the CPU until it is ready.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core ML wird vorbereitet. Bis dahin läuft die Erkennung auf der CPU."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preparando Core ML. Hasta que esté listo, el reconocimiento usará la CPU."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core MLを準備中です。準備が完了するまではCPUで認識します。"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Идёт прогрев Core ML. Пока он не завершится, речь распознаёт CPU."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在预热 Core ML。预热完成前使用 CPU 识别语音。"
+          }
+        }
+      }
+    },
+    "Core ML is ready. It can use the Neural Engine for the encoder. Other steps use the CPU.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core ML ist bereit. Für den Encoder kann es die Neural Engine nutzen. Die übrigen Schritte laufen auf der CPU."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core ML está listo. Puede usar Neural Engine para el codificador. El resto se procesa en la CPU."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core MLの準備ができました。エンコーダーにはNeural Engineを使用できます。その他の処理はCPUで行います。"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core ML готов. Для кодирования звука он может использовать Neural Engine. Остальные этапы выполняет CPU."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core ML 已就绪。编码器可使用神经网络引擎，其他步骤使用 CPU。"
+          }
+        }
+      }
+    },
+    "Core ML failed. Using the CPU. Switch to CPU and back to retry.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core ML ist fehlgeschlagen. Die CPU wird verwendet. Zum Wiederholen zur CPU und wieder zurück wechseln."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core ML ha fallado. Se usa la CPU. Para reintentar, elige CPU y vuelve a Neural Engine."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core MLでエラーが発生したため、CPUを使用します。再試行するにはCPUを選んでからNeural Engineに戻してください。"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ошибка Core ML. Распознавание идёт на CPU. Для повтора выберите CPU, затем снова Neural Engine."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Core ML 出错，正在使用 CPU。要重试，请切换到 CPU 后再切回神经网络引擎。"
+          }
+        }
+      }
+    },
     "Model auto-unload": {
       "localizations": {
         "de": {

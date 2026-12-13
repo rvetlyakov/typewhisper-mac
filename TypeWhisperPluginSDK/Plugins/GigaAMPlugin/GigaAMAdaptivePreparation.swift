@@ -15,6 +15,18 @@ final class GigaAMAdaptivePreparation<Value: Sendable>: @unchecked Sendable {
     private var failed = false
     private let logger = Logger(subsystem: "com.typewhisper.gigaam", category: "adaptive-coreml")
 
+    enum State: Sendable {
+        case idle, preparing, ready, failed
+    }
+
+    var state: State {
+        lock.withLock {
+            if prepared != nil { return .ready }
+            if task != nil { return .preparing }
+            return failed ? .failed : .idle
+        }
+    }
+
     var ready: Ready? { lock.withLock { prepared } }
 
     @discardableResult

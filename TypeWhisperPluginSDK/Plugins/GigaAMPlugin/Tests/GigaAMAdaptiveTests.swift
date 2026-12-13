@@ -16,7 +16,17 @@ final class GigaAMAdaptiveTests: XCTestCase {
             let localized = try XCTUnwrap(Bundle(path: path), code)
             let descriptionText = localized.localizedString(forKey: description, value: nil, table: nil)
             let errorText = localized.localizedString(forKey: error, value: nil, table: nil)
-            for key in ["Model auto-unload", "Follow TypeWhisper", "Never unload GigaAM"] {
+            for key in [
+                "Model auto-unload", "Follow TypeWhisper", "Never unload GigaAM",
+                "Speech recognition", "Uses only the CPU (ONNX). No Core ML warm-up is needed.",
+                "This version of GigaAM supports CPU recognition only.",
+                "This model uses the CPU. Neural Engine acceleration is available for GigaAM v4 only.",
+                "Core ML prepares when GigaAM v4 loads. Until then, recognition uses the CPU.",
+                "The optional Core ML model is not installed. Using the CPU.",
+                "Preparing Core ML. Recognition uses the CPU until it is ready.",
+                "Core ML is ready. It can use the Neural Engine for the encoder. Other steps use the CPU.",
+                "Core ML failed. Using the CPU. Switch to CPU and back to retry."
+            ] {
                 XCTAssertNotEqual(localized.localizedString(forKey: key, value: nil, table: nil), key, code)
             }
             XCTAssertNotEqual(descriptionText, description, code)
@@ -198,6 +208,7 @@ extension GigaAMAdaptiveTests {
                 }
             }
         }
+        XCTAssertEqual(preparation.state, .preparing)
         XCTAssertNil(preparation.start { 99 })
         preparation.reset()
         let current = try XCTUnwrap(preparation.start { 2 })
@@ -205,8 +216,19 @@ extension GigaAMAdaptiveTests {
         await barrier.release(1)
         await first?.value
         XCTAssertEqual(preparation.ready?.value, 2)
+        XCTAssertEqual(preparation.state, .ready)
+        let previous = try XCTUnwrap(preparation.ready)
         preparation.reset()
+        XCTAssertEqual(preparation.state, .idle)
         XCTAssertNil(preparation.ready)
+        let next = try XCTUnwrap(preparation.start { 3 })
+        await next.value
+        preparation.reject(previous)
+        XCTAssertEqual(preparation.state, .ready, "An old inference must not disable the new backend")
+        preparation.reject(try XCTUnwrap(preparation.ready))
+        XCTAssertEqual(preparation.state, .failed)
+        preparation.reset()
+        XCTAssertEqual(preparation.state, .idle)
     }
 
     private actor SelfBarrier {

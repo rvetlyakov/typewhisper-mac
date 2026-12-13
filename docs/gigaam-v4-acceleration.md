@@ -84,7 +84,23 @@ ONNX model first. v3, Multilingual v2, macOS 14 and the Mac App Store edition
 use the existing ONNX path. There is no model download, model-ID change,
 window setting or live streaming in this implementation.
 
-After a v4 model loads, the plugin checks for an explicitly installed
+### Choosing a backend
+
+In GigaAM's **Speech recognition** control, **CPU** uses only ONNX and never
+starts a Core ML warm-up. **Neural Engine** keeps the branch's previous
+preference: use Core ML for the v4 encoder if available, with ONNX as the
+fallback. Core ML chooses the actual device with `.cpuAndNeuralEngine`; the
+frontend and decoder run on the CPU. The label describes readiness for the
+next request, not the hardware used by a previous one. Unsupported models
+and builds show a CPU-only explanation instead of the selector.
+
+The preference persists independently of the idle timer. Switching to CPU
+cancels pending preparation and drops the plugin's reference to the Core ML
+graphs without unloading ONNX. A transcription already in progress keeps its
+own backend for all chunks. Switching back prepares the loaded v4 model again;
+this also retries a failed preparation. Switching modes never downloads a model.
+
+In Neural Engine mode, after v4 loads, the plugin checks for an explicitly installed
 [Adaptive Core ML asset](https://huggingface.co/ilsvls/gigaam-v4-adaptive-coreml/tree/3b72964e23eeddb149db128a3b7c90d08d307ffd).
 It checks the pinned SHA-256 digests of the files it uses, compiles the encoder
 to a persistent cache, then loads and primes the short and main functions off
@@ -104,8 +120,8 @@ the control. The setting does not affect the other transcription or LLM plugins.
 
 When GigaAM is the selected engine, opting in also restores the last loaded
 model from local files at launch or when enabled. No background downloads or
-periodic predictions are needed. Both v4 Core ML functions warm once per model
-load if the asset is installed. A request that arrives before preparation
+periodic predictions are needed. In Neural Engine mode, both v4 Core ML functions
+warm once per model load if the asset is installed. A request that arrives before preparation
 finishes still uses ONNX. Pinning does not block explicit unload, deletion,
 model replacement or plugin deactivation.
 
@@ -115,6 +131,20 @@ smallest function that fits the actual feature count. Shorter inputs are never
 split to fill a profile. GigaAM v4 E2E decoding uses compatible
 FP32 head weights and a native Swift frontend/decoder with Accelerate. VAD,
 larger encoder profiles and GPU execution are not enabled in the plugin.
+
+### Live preview and text insertion
+
+GigaAM v4 remains a batch engine in both modes. With GigaAM as the preview
+engine, TypeWhisper can re-transcribe up to the most recent 10 seconds of
+speech at roughly three-second intervals while recording. A partial can change
+as it gains context. After recording ends, GigaAM processes the full recording.
+
+**Appearance → Indicator → Show live transcript preview** controls the
+overlay. **Advanced → Recording → Show live transcript in the active text
+field** is independent: when enabled, it also writes partial text into the
+active field, including chat composers. To see the draft without putting it
+in the editor, turn off the active-field option and leave preview enabled.
+Neither setting changes whether GigaAM processes audio on CPU or in Core ML.
 
 ### Install and remove the accelerator in a development build
 
@@ -132,8 +162,10 @@ test -f "$asset/runtime.json" && test ! -e "$destination" &&
   mkdir -p "$accelerators" && ditto "$asset" "$destination"
 ```
 
-Launch the branch's Dev build and select GigaAM v4. Stop the Dev app and move
-`gigaam-v4-coreml-v1` and its sibling `compiled-v1` to the Trash to revert.
+Launch the branch's Dev build, select GigaAM v4 and choose **Neural Engine**.
+Choose **CPU** to disable acceleration without deleting anything. To remove
+the optional files, stop the Dev app and move `gigaam-v4-coreml-v1` and its
+sibling `compiled-v1` to the Trash.
 Do not remove the plugin's `models` directory. The plugin does not fetch
 the asset during restore or prompt for it. To recover a stale compiled cache,
 quit the Dev app and move only `compiled-v1` to the Trash before retrying.
