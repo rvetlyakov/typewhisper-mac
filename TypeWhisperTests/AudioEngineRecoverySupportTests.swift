@@ -1242,6 +1242,55 @@ final class AudioEngineRecoverySupportTests: XCTestCase {
         XCTAssertLessThan(service.lastStopReleaseTail.duration, 0.05)
     }
 
+    func testReleaseTailEndsOnRoomNoiseThatAGainLiftsAboveTheSpeechFloor() async throws {
+        let service = AudioRecordingService()
+        service.hasMicrophonePermissionOverride = true
+        service.startRecordingOverride = {}
+        try service.startRecording()
+        service.startRecordingOverride = nil
+        service.engineTeardownOverride = { _ in }
+        service.testingSetAudioEngine(RunningAudioEngine())
+        // +12 dB lifts room noise of 0.0015 to about 0.006, above the speech floor of 0.004.
+        service.microphoneGain = .manual(gainDB: 12)
+        let roomNoise = Array(repeating: 0.0015 as Float, count: 533)
+        service.testingProcessConvertedSamples(roomNoise)
+        service.testingProcessConvertedSamples(Array(repeating: 0.02 as Float, count: 16_000))
+        for _ in 0..<8 { service.testingProcessConvertedSamples(roomNoise) }
+
+        let samples = await service.stopRecording(policy: .finalizeShortSpeech(releaseTail: .hotkeyStop))
+
+        XCTAssertEqual(samples.count, 533 + 16_000 + 8 * 533)
+        XCTAssertGreaterThan(samples.last ?? 0, DictationSpeechActivity.speechRMSFloor, "The recording keeps the gain")
+        XCTAssertEqual(service.lastStopReleaseTail, .settled(duration: service.lastStopReleaseTail.duration))
+        XCTAssertLessThan(service.lastStopReleaseTail.duration, 0.05)
+    }
+
+    func testReleaseTailJudgesTheRecordingAgainWhenTheGainGoesOffDuringIt() async throws {
+        let service = AudioRecordingService()
+        service.hasMicrophonePermissionOverride = true
+        service.startRecordingOverride = {}
+        try service.startRecording()
+        service.startRecordingOverride = nil
+        service.engineTeardownOverride = { _ in }
+        service.testingSetAudioEngine(RunningAudioEngine())
+        service.microphoneGain = .manual(gainDB: 12)
+        service.testingProcessConvertedSamples(Array(repeating: 0.0015 as Float, count: 4_000))
+        // Speech still runs when the key is released, after the gain went off.
+        service.microphoneGain = .off
+        service.testingProcessConvertedSamples(Array(repeating: 0.05 as Float, count: 16_000))
+
+        let tail = AudioRecordingService.ReleaseTail(
+            maxDuration: 0.2,
+            quietDuration: 0.15,
+            minimumRecordingDuration: 0.3
+        )
+        _ = await service.stopRecording(policy: .finalizeShortSpeech(releaseTail: tail))
+
+        guard case .reachedMaxDuration = service.lastStopReleaseTail else {
+            return XCTFail("The quiet before the gain change ended the tail: \(service.lastStopReleaseTail)")
+        }
+    }
+
     func testReleaseTailEndsWhenTheStopIsCancelled() async throws {
         let service = AudioRecordingService()
         service.hasMicrophonePermissionOverride = true
@@ -5412,6 +5461,7 @@ final class CoreAudioHALInputCaptureSessionTests: XCTestCase {
         let disposed = expectation(description: "HAL session finalizes after quiescence")
         operations.disposeHook = { disposed.fulfill() }
         session.stop()
+        CoreAudioHALInputCaptureSession.testingWaitForQueuedUnitStops()
 
         XCTAssertEqual(operations.stopCalls, 1)
         XCTAssertEqual(operations.uninitializeCalls, 0)
@@ -5448,6 +5498,7 @@ final class CoreAudioHALInputCaptureSessionTests: XCTestCase {
         operations.disposeHook = { disposed.fulfill() }
 
         session.stop()
+        CoreAudioHALInputCaptureSession.testingWaitForQueuedUnitStops()
 
         XCTAssertEqual(try XCTUnwrap(lateCallbackStatus), noErr)
         XCTAssertEqual(operations.invokeStoredCallback(), noErr)
@@ -5459,6 +5510,56 @@ final class CoreAudioHALInputCaptureSessionTests: XCTestCase {
         wait(for: [disposed], timeout: 1.0)
         XCTAssertEqual(operations.uninitializeCalls, 1)
         XCTAssertEqual(operations.disposeCalls, 1)
+    }
+
+    func testStopDeliversCapturedSlicesWithoutWaitingForTheHALStop() throws {
+        let operations = FakeCoreAudioHALInputOperations()
+        let format = try XCTUnwrap(AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            channels: 1,
+            interleaved: false
+        ))
+        let delivered = DeliveredInputSlices()
+        let captured = [Float](repeating: 0.25, count: 64)
+        operations.renderDataHook = { buffers, _ in
+            fillRenderedChannels(buffers, with: [captured])
+        }
+        let session = try CoreAudioHALInputCaptureSession(
+            deviceID: AudioDeviceID(917),
+            format: format,
+            bufferSize: 128,
+            label: "test-hal-background-stop",
+            operations: operations,
+            deliveryInterval: .seconds(3_600),
+            firstSliceDeliveryInterval: .seconds(3_600)
+        ) { buffer in
+            delivered.record(buffer)
+        }
+        XCTAssertEqual(operations.invokeStoredCallback(frameCount: 64), noErr)
+
+        // The HAL stop blocks until the test releases it; stop() must not wait for it.
+        let releaseHALStop = DispatchSemaphore(value: 0)
+        let halStopFinished = OSAllocatedUnfairLock(initialState: false)
+        let unitStopped = expectation(description: "HAL unit stopped")
+        operations.stopHook = {
+            _ = releaseHALStop.wait(timeout: .now() + 2.0)
+            halStopFinished.withLock { $0 = true }
+            unitStopped.fulfill()
+        }
+        let disposed = expectation(description: "background-stopped session finalizes")
+        operations.disposeHook = { disposed.fulfill() }
+
+        session.stop()
+
+        XCTAssertFalse(halStopFinished.withLock { $0 })
+        XCTAssertEqual(delivered.slices, [[captured]])
+        XCTAssertEqual(operations.invokeStoredCallback(frameCount: 64), noErr)
+        XCTAssertEqual(operations.renderCalls.count, 1)
+        releaseHALStop.signal()
+        wait(for: [unitStopped, disposed], timeout: 2.0)
+        XCTAssertEqual(operations.stopCalls, 1)
+        XCTAssertEqual(delivered.slices.count, 1)
     }
 
     func testCallbackContextSealWaitsForDrainAndRejectsFutureEntries() {
@@ -5564,6 +5665,7 @@ final class CoreAudioHALInputCaptureSessionTests: XCTestCase {
 
         session.stop()
         session.stop()
+        CoreAudioHALInputCaptureSession.testingWaitForQueuedUnitStops()
 
         XCTAssertEqual(operations.stopCalls, 1)
         XCTAssertEqual(operations.uninitializeCalls, 0)
@@ -5607,6 +5709,7 @@ final class CoreAudioHALInputCaptureSessionTests: XCTestCase {
         wait(for: [renderStarted], timeout: 1.0)
 
         session.stop()
+        CoreAudioHALInputCaptureSession.testingWaitForQueuedUnitStops()
         XCTAssertEqual(operations.stopCalls, 1)
 
         Thread.sleep(
@@ -5666,6 +5769,7 @@ final class CoreAudioHALInputCaptureSessionTests: XCTestCase {
         wait(for: [renderStarted], timeout: 1.0)
 
         session.stop()
+        CoreAudioHALInputCaptureSession.testingWaitForQueuedUnitStops()
 
         XCTAssertEqual(operations.stopCalls, 1)
         XCTAssertEqual(delivered.slices, [[tail]])

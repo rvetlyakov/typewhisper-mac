@@ -1394,6 +1394,13 @@ final class DictationViewModel: ObservableObject {
         await postInsertionPersistenceTask?.value
     }
 
+    /// Called when post-processing starts to wait for the browser URL.
+    var testingBrowserURLWaitStarted: (() -> Void)?
+
+    var testingTranscriptionTask: Task<Void, Never>? {
+        transcriptionTask
+    }
+
     func prepareScreenshotIndicatorFixture(partialText: String = "") {
         guard AppConstants.isScreenshotAutomation else { return }
 
@@ -1954,6 +1961,10 @@ final class DictationViewModel: ObservableObject {
             self.stopDictation(capturesReleaseTail: true)
         }
 
+        hotkeyService.onDictationHandOver = { [weak self] in
+            self?.dropDictationForWorkflowShortcut()
+        }
+
         hotkeyService.onWorkflowDictationStart = { [weak self] workflowId, requestTimestamp in
             self?.handleHotkeyDictationStart(
                 forcedWorkflowId: workflowId,
@@ -2456,6 +2467,22 @@ final class DictationViewModel: ObservableObject {
         }
     }
 
+    /// A workflow shortcut completed the chord whose first key started this dictation. The
+    /// recording is dropped without transcription, and the workflow shortcut starts its own.
+    private func dropDictationForWorkflowShortcut() {
+        if pendingHotkeyDictationStart != nil {
+            pendingHotkeyDictationStart = nil
+            pendingHotkeyStartTask?.cancel()
+            pendingHotkeyStartTask = nil
+            return
+        }
+        let isStarting = state == .processing && recordingStartTask != nil
+        guard state == .recording || isStarting, !isStopInFlight else { return }
+        logger.info("Dropping the dictation for the workflow shortcut that completes its chord")
+        abortActiveRecordingImmediately(sessionMessage: String(localized: "Cancelled"))
+        resetDictationState()
+    }
+
     private func handleHotkeyDictationStart(
         forcedWorkflowId: UUID? = nil,
         requestUptimeNanoseconds: UInt64
@@ -2723,8 +2750,11 @@ final class DictationViewModel: ObservableObject {
 
         // Resolve browser URL asynchronously after recording has already started.
         // If a more specific URL workflow matches, update the active rule on the fly.
-        // Skip URL resolution when a forced workflow is set (manual shortcut overrides app matching).
-        guard resolveURL, forcedWorkflowId == nil, let bundleId = activeApp.bundleId else { return }
+        // A forced workflow skips URL resolution (manual shortcut overrides app matching), unless
+        // Greeting Lines needs the URL to leave web chats alone. Then the URL is only recorded.
+        let recordsURLOnly = forcedWorkflowId != nil
+        guard resolveURL, let bundleId = activeApp.bundleId,
+              !recordsURLOnly || GreetingLineBreaker.needsBrowserURL(bundleIdentifier: bundleId) else { return }
         urlResolutionTask = Task { [weak self] in
             guard let self else { return nil }
             logger.info("URL resolution: starting for bundleId=\(bundleId)")
@@ -2746,6 +2776,7 @@ final class DictationViewModel: ObservableObject {
             }
 
             capturedActiveApp = (name: currentApp.name, bundleId: currentApp.bundleId, url: resolvedURL)
+            if recordsURLOnly { return resolvedURL }
             let hiddenLiveSessionWasDeferred = hiddenLiveSessionAwaitsWebsiteWorkflow
             hiddenLiveSessionAwaitsWebsiteWorkflow = false
 
@@ -2939,7 +2970,9 @@ final class DictationViewModel: ObservableObject {
     }
 
     private func browserURLRequiredBeforeInsertion(bundleIdentifier: String?) -> Bool {
-        hasApplicableWebsiteWorkflow(bundleIdentifier: bundleIdentifier)
+        // A forced workflow skips website matching; its URL lookup serves Greeting Lines, which
+        // waits for it only when it would change the text.
+        (forcedWorkflowId == nil && hasApplicableWebsiteWorkflow(bundleIdentifier: bundleIdentifier))
             || WorkflowOutputFormatResolver.isAutomaticFormat(effectiveOutputFormat)
             || effectiveActionPluginId != nil
             || PluginManager.shared?.postProcessors.isEmpty == false
@@ -3513,6 +3546,8 @@ final class DictationViewModel: ObservableObject {
                     configuredLanguageCandidates: languageCandidates,
                     detectedLanguage: result.detectedLanguage
                 )
+                // Greeting Lines can wait for a browser URL that is still being looked up.
+                let browserURLLookup = activeApp.url == nil ? urlResolutionTask : nil
                 // Every LLM request of this dictation, including fallbacks, retries and segments.
                 let llmUsage = LLMUsageLedger()
                 let ppResult = try await LLMUsageLedger.$current.withValue(llmUsage) {
@@ -3523,8 +3558,22 @@ final class DictationViewModel: ObservableObject {
                         normalizeNumbers: self.effectiveNumberNormalizationOverride,
                         llmFailureFallbackText: actionPluginId == nil ? text : nil,
                         // Snippet and correction usage counters are saved after insertion.
-                        deferUsageCountSaves: true
+                        deferUsageCountSaves: true,
+                        pendingBrowserURL: browserURLLookup.map { lookup in
+                            {
+                                #if DEBUG
+                                self.testingBrowserURLWaitStarted?()
+                                #endif
+                                return await lookup.value
+                            }
+                        }
                     )
+                }
+                // A cancel during a step that waits (the browser URL for Greeting Lines) ends the
+                // dictation here, before its text is recorded or inserted.
+                guard !Task.isCancelled else {
+                    saveDeferredPostProcessingUsageCounts()
+                    return
                 }
                 llmUsage.merge(incrementalLLMUsage)
                 text = ppResult.text

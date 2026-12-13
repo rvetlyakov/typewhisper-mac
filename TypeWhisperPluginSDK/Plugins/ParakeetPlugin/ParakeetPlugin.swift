@@ -97,7 +97,7 @@ final class ParakeetModelPrewarm: @unchecked Sendable {
 // a host reads a declared policy for a model override by selecting that model, which reloads
 // Parakeet models.
 @objc(ParakeetPlugin)
-final class ParakeetPlugin: NSObject, DictionaryTermHintSourceProgressTranscriptionEnginePlugin, DictionaryTermsSettingEnabling, LiveTranscriptionCapablePlugin, LiveTranscriptionModelSupportProviding, LiveTranscriptionProgressModeProviding, PluginSettingsActivityReporting, PassiveModelRestoreProviding, TransientModelSelectionProviding, PluginCustomModelImportInspecting, @unchecked Sendable {
+final class ParakeetPlugin: NSObject, DictionaryTermHintSourceProgressTranscriptionEnginePlugin, DictionaryTermsSettingEnabling, DictionaryTermsBudgetProviding, LiveTranscriptionCapablePlugin, LiveTranscriptionModelSupportProviding, LiveTranscriptionProgressModeProviding, PluginSettingsActivityReporting, PassiveModelRestoreProviding, TransientModelSelectionProviding, PluginCustomModelImportInspecting, @unchecked Sendable {
     static let pluginId = "com.typewhisper.parakeet"
     static let pluginName = "Parakeet"
     static let vocabularyAssetFileName = "parakeet_vocab.json"
@@ -380,6 +380,15 @@ final class ParakeetPlugin: NSObject, DictionaryTermHintSourceProgressTranscript
         return vocabularyBoostingEnabled ? .supported : .requiresPluginSetting
     }
 
+    /// The most terms Vocabulary Boosting checks; each term adds work to every dictation.
+    static let maximumVocabularyTermCount = 256
+
+    /// As many terms as Vocabulary Boosting checks; without a budget the host would cut the
+    /// dictionary at 600 characters, about 40 to 60 terms.
+    var dictionaryTermsBudget: DictionaryTermsBudget {
+        DictionaryTermsBudget(maxTerms: Self.maximumVocabularyTermCount)
+    }
+
     var dictionaryTermsSettingSummary: String {
         String(
             localized: "Parakeet recognizes your terms better with Vocabulary Boosting (about 100 MB download).",
@@ -639,6 +648,7 @@ final class ParakeetPlugin: NSObject, DictionaryTermHintSourceProgressTranscript
     /// sherpa-onnx plugin applies the same rules in `UnknownTokens.cs`.
     static func removingUnknownTokens(from text: String) -> String {
         let marker = "<unk>"
+        let text = text.replacingOccurrences(of: keptUnknownToken, with: marker)
         guard text.contains(marker) else { return text }
         var cleaned = text
             .replacingOccurrences(of: "(?<=\\p{Lu})<unk>(?=\\p{Lu})", with: "&", options: .regularExpression)
@@ -652,6 +662,36 @@ final class ParakeetPlugin: NSObject, DictionaryTermHintSourceProgressTranscript
             .replacingOccurrences(of: " {2,}", with: " ", options: .regularExpression)
             .replacingOccurrences(of: " +([,.;:!?)\\]}…])", with: "$1", options: .regularExpression)
         return cleaned.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// What the TDT models' unknown token reads as in the vocabulary the plugin hands FluidAudio.
+    /// Since 0.18 FluidAudio drops every "<unk>" from the text and the word timings before
+    /// returning them, which left the rules of `removingUnknownTokens(from:)` nothing to work on:
+    /// Ultra's "M<unk>A" came back as "MA" and v3's "nach <unk> 280 BGB" with two spaces.
+    /// FluidAudio keeps a token under any other name, and the cleanup reads this one as "<unk>".
+    /// The name keeps the characters of "<unk>", because the decoder also judges tokens by them:
+    /// with a language set it only picks tokens in that language's script, and a name such as
+    /// "\u{FFFD}" was never picked, so v3 wrote "nach . 280" instead.
+    static let keptUnknownToken = "<UNK>"
+
+    /// `models` with the unknown token renamed to `keptUnknownToken`, everything else unchanged.
+    static func keepingUnknownTokens(_ models: AsrModels) -> AsrModels {
+        guard models.vocabulary.values.contains(ASRConstants.sentencePieceUnknownToken) else { return models }
+        return AsrModels(
+            encoder: models.encoder,
+            preprocessor: models.preprocessor,
+            decoder: models.decoder,
+            joint: models.joint,
+            ctcHead: models.ctcHead,
+            encoderLadder: models.encoderLadder,
+            configuration: models.configuration,
+            vocabulary: keepingUnknownTokens(models.vocabulary),
+            version: models.version
+        )
+    }
+
+    static func keepingUnknownTokens(_ vocabulary: [Int: String]) -> [Int: String] {
+        vocabulary.mapValues { $0 == ASRConstants.sentencePieceUnknownToken ? keptUnknownToken : $0 }
     }
 
     private func runInference(_ samples: [Float], manager: AsrManager, language: Language?) async throws -> ASRResult {
@@ -701,42 +741,12 @@ final class ParakeetPlugin: NSObject, DictionaryTermHintSourceProgressTranscript
         return { samples in
             // Empty terms still run mel + encoder inference, without configuring
             // vocabulary, rescoring synthetic text, or downloading any assets.
-            _ = try await spotKeywords(
-                in: samples,
-                spotter: spotter,
-                models: models,
-                vocabulary: CustomVocabularyContext(terms: [])
-            )
-        }
-    }
-
-    /// Spots the vocabulary's terms in the audio. FluidAudio 0.17.5's spotter spends most of its
-    /// time converting the CTC output (see `ParakeetCtcLogProbabilities`), so the plugin computes
-    /// the log-probabilities itself when it can read `models`, and FluidAudio scores the terms.
-    static func spotKeywords(
-        in audioSamples: [Float],
-        spotter: CtcKeywordSpotter,
-        models: CtcModels?,
-        vocabulary: CustomVocabularyContext
-    ) async throws -> CtcKeywordSpotter.SpotKeywordsResult {
-        guard let models, ParakeetCtcLogProbabilities.supports(models) else {
-            return try await spotter.spotKeywordsWithLogProbs(
-                audioSamples: audioSamples,
-                customVocabulary: vocabulary,
+            _ = try await spotter.spotKeywordsWithLogProbs(
+                audioSamples: samples,
+                customVocabulary: CustomVocabularyContext(terms: []),
                 minScore: nil
             )
         }
-        let result = try await ParakeetCtcLogProbabilities.compute(
-            for: audioSamples,
-            models: models,
-            blankId: spotter.blankId
-        )
-        return spotter.spotKeywordsFromLogProbs(
-            logProbs: result.logProbs,
-            frameDuration: result.frameDuration,
-            customVocabulary: vocabulary,
-            minScore: nil
-        )
     }
 
     static func sourceProgress(
@@ -813,7 +823,7 @@ final class ParakeetPlugin: NSObject, DictionaryTermHintSourceProgressTranscript
         var wordEnd: Double = 0
 
         for timing in tokenTimings {
-            let token = timing.token
+            let token = timing.token.replacingOccurrences(of: keptUnknownToken, with: unknownTokenMarker)
             if token.isEmpty || token == "<blank>" || token == "<pad>" { continue }
 
             let markerSplit = markerSeparatesWords(currentWord, nextToken: token)
@@ -984,9 +994,9 @@ final class ParakeetPlugin: NSObject, DictionaryTermHintSourceProgressTranscript
             if loadIntoMemory {
                 // FluidAudio's loader may repair the cache by downloading; while downloads
                 // are refused, load the installed files directly.
-                let models = downloadRefusal == nil
-                    ? try await CtcModels.downloadAndLoad(variant: .ctc110m)
-                    : try await CtcModels.loadDirect(from: cacheDir, variant: .ctc110m)
+                let models = try await (downloadRefusal == nil
+                    ? CtcModels.downloadAndLoad(variant: .ctc110m)
+                    : CtcModels.loadDirect(from: cacheDir, variant: .ctc110m))
                 let tokenizer = try await CtcTokenizer.load(from: cacheDir)
                 ctcModels = models
                 ctcTokenizer = tokenizer
@@ -1062,7 +1072,7 @@ final class ParakeetPlugin: NSObject, DictionaryTermHintSourceProgressTranscript
             return
         }
 
-        let cappedTerms = Array(terms.prefix(256))
+        let cappedTerms = Array(terms.prefix(Self.maximumVocabularyTermCount))
         let vocab = CustomVocabularyContext(terms: cappedTerms)
         let blankId = ctcModels.vocabulary.count
         let spotter = CtcKeywordSpotter(models: ctcModels, blankId: blankId)
@@ -1119,11 +1129,9 @@ final class ParakeetPlugin: NSObject, DictionaryTermHintSourceProgressTranscript
         else {
             return nil
         }
-        // The spotter was made from these models; they are only replaced after it is cleared.
-        let models = ctcModels
         return KeywordSpotting(
             task: Task {
-                try await Self.spotKeywords(in: audioSamples, spotter: spotter, models: models, vocabulary: vocab)
+                try await spotter.spotKeywordsWithLogProbs(audioSamples: audioSamples, customVocabulary: vocab, minScore: nil)
             },
             rescorer: rescorer,
             vocabulary: vocab,
@@ -1379,7 +1387,7 @@ final class ParakeetPlugin: NSObject, DictionaryTermHintSourceProgressTranscript
             // Nemotron decodes with its own streams instead.
             let manager: AsrManager? = version == .nemotronStreaming ? nil : AsrManager(config: Self.asrConfiguration)
             if let manager, let models {
-                try await manager.loadModels(models)
+                try await manager.loadModels(Self.keepingUnknownTokens(models))
             }
             downloadProgress = 1.0
 
@@ -2736,12 +2744,16 @@ enum ParakeetVocabularyGuard {
         return Set(leading).union(trailing)
     }
 
-    /// The dictation language, or the user's languages when it is detected, plus English,
-    /// which users mix into every language.
+    /// The dictation language, or the user's languages when it is detected ("auto" or "und"
+    /// name none, as an API request may send), plus English, which users mix into every language.
     @MainActor
-    static func spellCheckLanguages(for language: String?) -> [String] {
+    static func spellCheckLanguages(
+        for language: String?,
+        preferredLanguages: [String] = Locale.preferredLanguages
+    ) -> [String] {
         let available = NSSpellChecker.shared.availableLanguages
-        let requested = (language.map { [$0] } ?? Locale.preferredLanguages) + ["en"]
+        let named = language.flatMap { ["", "auto", "und"].contains($0.lowercased()) ? nil : $0 }
+        let requested = (named.map { [$0] } ?? preferredLanguages) + ["en"]
         var languages: [String] = []
         for code in requested {
             let primary = code.lowercased().split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? ""
