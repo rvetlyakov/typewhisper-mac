@@ -516,7 +516,7 @@ extension GigaAMPlugin {
         }
     }
 
-    func unloadModel(clearPersistence: Bool = true) {
+    private func unloadModel(clearPersistence: Bool) {
         activationLock.withLock {
             // Reject pending loads before they can repopulate an unloaded engine.
             activationID = UUID()
@@ -589,7 +589,7 @@ extension GigaAMPlugin {
         try? store.deleteModelFiles(for: modelDef.repoId, legacyDirectories: [])
     }
 
-    fileprivate func deleteModelFiles(_ modelDef: GigaAMModelDef) throws {
+    private func deleteModelFiles(_ modelDef: GigaAMModelDef) throws {
         guard let modelsDirectory else { return }
         try PluginHuggingFaceModelStore(modelsDirectory: modelsDirectory)
             .deleteModelFiles(for: modelDef.repoId, legacyDirectories: [])
@@ -1046,8 +1046,8 @@ private struct GigaAMSettingsView: View {
                         .foregroundStyle(.green)
                         .accessibilityLabel(Text("Loaded", bundle: bundle))
                     Button(String(localized: "Unload", bundle: bundle)) {
-                        plugin.unloadModel()
-                        try? plugin.deleteModelFiles(modelDef)
+                        // Keep the offline model restorable. File removal has its own confirmation in the host.
+                        plugin.triggerAutoUnload()
                         modelState = plugin.modelState
                     }
                     .buttonStyle(.bordered)

@@ -96,8 +96,9 @@ final class GigaAMAdaptiveHostTests: XCTestCase {
         let snapshot = modelContainer.appendingPathComponent(try XCTUnwrap(definition.revision))
         try manager.createDirectory(at: snapshot, withIntermediateDirectories: true)
         for file in try manager.contentsOfDirectory(atPath: cpu) where file.hasSuffix(".onnx") || file.hasSuffix(".txt") {
-            try manager.createSymbolicLink(at: snapshot.appendingPathComponent(file),
-                                           withDestinationURL: URL(fileURLWithPath: cpu).appendingPathComponent(file).resolvingSymlinksInPath())
+            // Explicit deletion below must only ever operate on the test host's copy.
+            try manager.copyItem(at: URL(fileURLWithPath: cpu).appendingPathComponent(file).resolvingSymlinksInPath(),
+                                 to: snapshot.appendingPathComponent(file))
         }
         let audioURL = URL(fileURLWithPath: audioPath)
         let file = try AVAudioFile(forReading: audioURL)
@@ -186,6 +187,22 @@ final class GigaAMAdaptiveHostTests: XCTestCase {
         let reset = await plugin.waitForAdaptivePreparation()
         XCTAssertFalse(reset)
         XCTAssertTrue(host.keepsModelLoaded)
+        XCTAssertEqual(plugin.selectedModelId, modelID)
+        XCTAssertEqual(host.userDefault(forKey: "loadedModel") as? String, modelID)
+        XCTAssertTrue(plugin.downloadedModels.contains { $0.id == modelID })
+
+        // Dictation starts a generic restore, not a model-specific download.
+        plugin.processingMode = .cpu
+        plugin.triggerRestoreModel()
+        await plugin.genericModelLoadTask?.value
+        let restored = try await plugin.transcribe(audio: clip, language: "ru", translate: false, prompt: nil)
+        XCTAssertEqual(restored.text, cpuText.text)
+        try await plugin.deleteDownloadedModel(modelID)
+        XCTAssertFalse(plugin.isConfigured)
+        XCTAssertFalse(plugin.downloadedModels.contains { $0.id == modelID })
+        XCTAssertFalse(manager.fileExists(atPath: snapshot.path))
+        XCTAssertNil(host.userDefault(forKey: "loadedModel"))
+        XCTAssertNil(host.userDefault(forKey: "selectedModel"))
         #else
         throw XCTSkip("The opt-in backend is not part of this distribution")
         #endif

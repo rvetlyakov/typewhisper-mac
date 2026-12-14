@@ -128,6 +128,11 @@ warm once per model load if the asset is installed. A request that arrives befor
 finishes still uses ONNX. Pinning does not block explicit unload, deletion,
 model replacement or plugin deactivation.
 
+**Unload** releases the current model without deleting the local files or
+forgetting which model to restore. The next dictation can load it offline.
+To delete a download, expand the downloaded models in the plugin settings
+and confirm **Remove**. Unloading does not change the retention preference.
+
 In one isolated M3 Pro test host, the whole process with both ONNX and the
 warmed Core ML model resident used 308 MiB of physical footprint after 15 s
 of idle time (658 MiB RSS, a different metric). That is not the extra
