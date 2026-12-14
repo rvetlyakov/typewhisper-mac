@@ -196,10 +196,19 @@ final class GigaAMAdaptiveHostTests: XCTestCase {
     private static func checkSwitchDuringRecognition(_ clip: AudioData, plugin: GigaAMPlugin) async throws {
         guard !clip.samples.isEmpty else { return XCTFail("Expected a non-empty test clip") }
         let samples = (0..<(12 * GigaAMRuntime.sampleRate)).map { clip.samples[$0 % clip.samples.count] }
+        let preview = AudioData(samples: Array(samples.suffix(10 * GigaAMRuntime.sampleRate)), wavData: Data(), duration: 10)
+        let progress = OSAllocatedUnfairLock(initialState: 0)
+        _ = try await plugin.transcribe(audio: preview, language: "ru", translate: false, prompt: nil) { _ in
+            progress.withLock { $0 += 1 }
+            return true
+        }
+        XCTAssertEqual(progress.withLock { $0 }, 1, "The complete preview fits one encoder call")
+        XCTAssertEqual(plugin.processingStatus, .ready, "A CPU fallback would also report one chunk")
+
         let audio = AudioData(samples: samples, wavData: Data(), duration: 12)
         let expected = try GigaAMAdaptivePolicy.ranges(in: samples).count
         XCTAssertGreaterThan(expected, 1)
-        let progress = OSAllocatedUnfairLock(initialState: 0)
+        progress.withLock { $0 = 0 }
         _ = try await plugin.transcribe(audio: audio, language: "ru", translate: false, prompt: nil) { _ in
             progress.withLock { $0 += 1 }
             plugin.processingMode = .cpu

@@ -135,10 +135,12 @@ memory charged to the full TypeWhisper app or a guarantee on other Macs.
 Choose **Neural Engine** with **Never unload GigaAM** for frequent dictation,
 or **Follow TypeWhisper** if reclaiming idle memory matters more.
 
-The accelerator preserves the whole input, cuts long recordings at quiet
-points in the second half of a 9.8-second window (4.9–9.8 s), and selects the
-smallest function that fits the actual feature count. Shorter inputs are never
-split to fill a profile. GigaAM v4 E2E decoding uses compatible
+The accelerator uses a single pass whenever the recording fits one of the
+two profiles. A full 10-second preview produces 999 mel frames and fits the
+1,024-frame profile. For longer recordings that do not fit, the accelerator
+preserves the whole input and cuts at quiet points in the second half of
+each 9.8-second window (4.9–9.8 s). Each chunk uses the smallest function
+that fits its actual feature count. GigaAM v4 E2E decoding uses compatible
 FP32 head weights and a native Swift frontend/decoder with Accelerate. VAD,
 larger encoder profiles and GPU execution are not enabled in the plugin.
 
@@ -199,7 +201,23 @@ quit the Dev app and move only `compiled-v1` to the Trash before retrying.
   Core ML recognition-only timings and direct plugin tests do not measure that
   host/UI latency. Use separate Dev data; do not capture real dictation contents.
 
-### Release-mode plugin measurements on M3 Pro
+### Ten-second preview measurements on M3 Pro
+
+The Release plugin processed the last ten seconds of 101 Russian and English
+speech recordings four times each, with Core ML ready. The table shows
+percentiles across the per-recording medians. A separate progress check
+confirmed that a ten-second preview used one chunk rather than two.
+
+| Core ML preview | p50 | p95 |
+| --- | ---: | ---: |
+| 9.8-second limit | 29.84 ms | 30.96 ms |
+| Single pass when the recording fits | 19.68 ms | 20.54 ms |
+
+These are ready-audio-to-text times, not the preview polling interval or
+the delay before text appears in another app. On the same 272-recording
+benchmark, all 125 inputs too long for one pass kept their previous cuts.
+
+### Earlier release-mode plugin measurements on M3 Pro
 
 macOS 27.2.1, Swift 6, the app's SDK and the plugin's locked ONNX Runtime
 1.24.2. The real-model test restores the CPU model from local files, runs a

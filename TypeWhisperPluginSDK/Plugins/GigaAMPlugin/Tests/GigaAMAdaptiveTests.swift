@@ -81,6 +81,43 @@ final class GigaAMAdaptiveTests: XCTestCase {
         XCTAssertEqual(try GigaAMAdaptivePolicy.ranges(in: []), [])
     }
 
+    func testTenSecondPreviewUsesOneMainProfileWithoutSplittingAtAPause() throws {
+        let frontend = try GigaAMAdaptiveFeatures(window: Array(repeating: 1, count: 320),
+                                                 melBank: Array(repeating: 0, count: 64 * 161))
+        // 9.8 s, the host's 10 s preview, and the last sample before frame 1,025.
+        for (count, expected) in [(156_800, 979), (160_000, 999), (164_159, 1_024)] {
+            let samples = [Float](repeating: 0, count: count)
+            XCTAssertEqual(try GigaAMAdaptivePolicy.ranges(in: samples), [0..<count])
+            let frames = try frontend.compute(samples[...]).frames
+            XCTAssertEqual(frames, expected)
+            XCTAssertEqual(GigaAMAdaptivePolicy.profile(frameCount: frames), .main)
+        }
+    }
+
+    func testSinglePassCapacityDoesNotMoveTheQuietCutWindowForLongAudio() throws {
+        let capacity = 164_159
+        var samples = [Float](repeating: 0.5, count: capacity)
+        // A deeper pause beyond 9.8 seconds must not move the long-recording cut.
+        samples.replaceSubrange(159_200..<160_800, with: [Float](repeating: 0, count: 1_600))
+        samples.replaceSubrange(140_000..<141_600, with: [Float](repeating: 0.1, count: 1_600))
+        XCTAssertEqual(try GigaAMAdaptivePolicy.ranges(in: samples), [0..<capacity])
+        samples.append(0.5)
+        XCTAssertEqual(try GigaAMAdaptivePolicy.ranges(in: samples), [0..<140_800, 140_800..<samples.count])
+    }
+
+    func testQuietCutComparesMeanPowerWhenTheLastWindowIsTruncated() throws {
+        var samples = [Float](repeating: 0.5, count: 252_801)
+        samples.replaceSubrange(95_200..<96_800, with: [Float](repeating: 0, count: 1_600))
+        samples.replaceSubrange(223_200..<224_800, with: [Float](repeating: 0.35, count: 1_600))
+        // The clipped final window has a smaller sum but higher mean than the full pause.
+        samples.replaceSubrange(252_000..., with: [Float](repeating: 0.4, count: 801))
+        XCTAssertEqual(try GigaAMAdaptivePolicy.ranges(in: samples),
+                       [0..<96_000, 96_000..<224_000, 224_000..<samples.count])
+        samples.replaceSubrange(252_000..., with: [Float](repeating: 0.1, count: 801))
+        XCTAssertEqual(try GigaAMAdaptivePolicy.ranges(in: samples),
+                       [0..<96_000, 96_000..<252_800, 252_800..<samples.count])
+    }
+
     func testQuietCutIncludesTheSecondHalfOfTheWindowButNeverCutsShortAudio() throws {
         var samples = [Float](repeating: 0.5, count: GigaAMAdaptivePolicy.maximumSamples)
         // A 100 ms pause at 5.2 s, outside the old 6.66–9.8 s search interval.
