@@ -167,29 +167,40 @@ text. To see no drafts at all, turn off both switches. The active-field
 switch is unavailable in the App Store build. Neither setting changes the
 backend or prevents the final transcription after you stop.
 
-### Install and remove the accelerator in a development build
+### Install and remove the optional accelerator
+
+Use a direct-distribution build with the GigaAM v4 Core ML support described
+above. The stable release that predates this change cannot use the accelerator.
+The App Store edition uses ONNX only.
 
 Keep the existing ONNX v4 model. Obtain the exact revision linked above
 (the independent conversion and source checkpoint include MIT license notices)
-and keep the downloaded asset's license with it. With the Dev app closed,
-copy the unpacked asset directory as shown; the directory must contain
-`runtime.json` and `encoder-shared` directly. No model files belong in Git.
+and keep the downloaded asset’s license with it. Quit the app before copying
+files. Choose the accelerator directory for **one** installation:
+
+- Release: `~/Library/Application Support/TypeWhisper/PluginData/com.typewhisper.gigaam/accelerators/`
+- Dev: `~/Library/Application Support/TypeWhisper-Dev/PluginData/com.typewhisper.gigaam/accelerators/`
+
+The example below targets Dev. For Release, set `app=TypeWhisper` instead.
+The unpacked directory must contain `runtime.json` and `encoder-shared`
+directly. Do not copy the compiled cache or commit model files to Git.
 
 ```bash
 asset=/path/to/gigaam-v4-adaptive-coreml
-accelerators="$HOME/Library/Application Support/TypeWhisper-Dev/PluginData/com.typewhisper.gigaam/accelerators"
+app=TypeWhisper-Dev
+accelerators="$HOME/Library/Application Support/$app/PluginData/com.typewhisper.gigaam/accelerators"
 destination="$accelerators/gigaam-v4-coreml-v1"
-test -f "$asset/runtime.json" && test ! -e "$destination" &&
+test -f "$asset/runtime.json" && test -d "$asset/encoder-shared" && test ! -e "$destination" &&
   mkdir -p "$accelerators" && ditto "$asset" "$destination"
 ```
 
-Launch the branch's Dev build, select GigaAM v4 and choose **Neural Engine**.
+Launch that build, select GigaAM v4 and choose **Neural Engine**.
 Choose **CPU** to disable acceleration without deleting anything. To remove
-the optional files, stop the Dev app and move `gigaam-v4-coreml-v1` and its
-sibling `compiled-v1` to the Trash.
-Do not remove the plugin's `models` directory. The plugin does not fetch
-the asset during restore or prompt for it. To recover a stale compiled cache,
-quit the Dev app and move only `compiled-v1` to the Trash before retrying.
+the optional files, quit the app and move `gigaam-v4-coreml-v1` and its
+sibling `compiled-v1` to the Trash. Do not remove the plugin’s `models`
+directory. The plugin does not fetch the asset during restore or prompt for it.
+To recover a stale compiled cache, quit the app and move only `compiled-v1`
+to the Trash before retrying.
 
 ### Verification contract
 

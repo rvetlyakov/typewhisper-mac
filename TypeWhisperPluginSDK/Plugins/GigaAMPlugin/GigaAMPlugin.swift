@@ -871,13 +871,13 @@ private struct GigaAMSettingsView: View {
                 Text("Model auto-unload", bundle: bundle)
             }
 
-            Text("Follow TypeWhisper frees memory after its idle timeout (10 minutes by default). Never unload GigaAM keeps the selected model ready between recordings while TypeWhisper is open.", bundle: bundle)
+            Text("“Follow TypeWhisper” uses the app’s auto-unload setting (10 minutes of inactivity by default). “Never unload GigaAM” keeps the selected model in memory between recordings.", bundle: bundle)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if processingStatus.mode != nil {
-                Text("For faster repeated dictation, choose Neural Engine and Never unload GigaAM. Core ML warms up when the model loads; recognition can use the CPU until it is ready. In one M3 Pro test, the idle process with the warmed model used about 310 MiB of physical memory. Usage varies by Mac.", bundle: bundle)
+            if processingStatus.mode == .neuralEngine {
+                Text("For Neural Engine, we recommend “Never unload GigaAM”. This avoids preparing Core ML again after a pause but uses more memory while idle.", bundle: bundle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

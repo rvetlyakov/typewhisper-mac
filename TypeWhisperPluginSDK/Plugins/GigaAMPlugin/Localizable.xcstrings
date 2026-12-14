@@ -1,70 +1,70 @@
 {
   "sourceLanguage": "en",
   "strings": {
-    "Follow TypeWhisper frees memory after its idle timeout (10 minutes by default). Never unload GigaAM keeps the selected model ready between recordings while TypeWhisper is open.": {
+    "“Follow TypeWhisper” uses the app’s auto-unload setting (10 minutes of inactivity by default). “Never unload GigaAM” keeps the selected model in memory between recordings.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wie in TypeWhisper gibt Speicher nach der eingestellten Leerlaufzeit frei (standardmäßig 10 Minuten). GigaAM nie entladen hält das gewählte Modell zwischen Aufnahmen bereit, solange TypeWhisper geöffnet ist."
+            "value": "„Wie in TypeWhisper“ übernimmt die Einstellung der App zum automatischen Entladen (standardmäßig nach 10 Minuten Inaktivität). Mit „GigaAM nie entladen“ bleibt das ausgewählte Modell zwischen Aufnahmen im Speicher."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Según TypeWhisper libera memoria tras el tiempo de inactividad configurado (10 minutos por defecto). No descargar nunca GigaAM de la memoria mantiene listo el modelo seleccionado entre grabaciones mientras TypeWhisper está abierto."
+            "value": "«Según TypeWhisper» usa el ajuste de descarga automática de la app (tras 10 minutos de inactividad por defecto). «No descargar nunca GigaAM de la memoria» mantiene el modelo seleccionado en la memoria entre grabaciones."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "「TypeWhisperの設定に従う」は、設定した無操作時間（デフォルトは10分）が過ぎるとメモリを解放します。「GigaAMを常にメモリに保持」は、TypeWhisperを開いている間、録音の合間も選択したモデルを使える状態に保ちます。"
+            "value": "「TypeWhisperの設定に従う」では、アプリの自動アンロード設定（デフォルトは操作しない状態が10分続いた後）が適用されます。「GigaAMを常にメモリに保持」では、録音の合間も選択したモデルをメモリに保持します。"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "«Как в TypeWhisper» освобождает память после периода бездействия (по умолчанию 10 минут). «Не выгружать GigaAM» держит выбранную модель наготове между записями, пока TypeWhisper открыт."
+            "value": "«Как в TypeWhisper» использует настройку автовыгрузки приложения (по умолчанию через 10 минут бездействия). «Не выгружать GigaAM» сохраняет выбранную модель в памяти между записями."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "“遵循 TypeWhisper 设置”会在设定的闲置时间后释放内存（默认为 10 分钟）。“始终将 GigaAM 保留在内存中”会在 TypeWhisper 打开期间让所选模型在录音间隔中保持就绪。"
+            "value": "“遵循 TypeWhisper 设置”使用应用的自动卸载设置（默认在闲置 10 分钟后卸载）。“始终将 GigaAM 保留在内存中”会在两次录音之间将所选模型保留在内存中。"
           }
         }
       }
     },
-    "For faster repeated dictation, choose Neural Engine and Never unload GigaAM. Core ML warms up when the model loads; recognition can use the CPU until it is ready. In one M3 Pro test, the idle process with the warmed model used about 310 MiB of physical memory. Usage varies by Mac.": {
+    "For Neural Engine, we recommend “Never unload GigaAM”. This avoids preparing Core ML again after a pause but uses more memory while idle.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Für schnelleres wiederholtes Diktieren wählen Sie Neural Engine und GigaAM nie entladen. Core ML wird beim Laden des Modells vorbereitet. Bis dahin kann die CPU die Erkennung übernehmen. In einem Test auf einem M3 Pro belegte der inaktive Prozess mit vorbereitetem Modell etwa 310 MiB physischen Speicher. Der Verbrauch variiert je nach Mac."
+            "value": "Für die Neural Engine empfehlen wir „GigaAM nie entladen“. So muss Core ML nach einer Pause nicht erneut vorbereitet werden. Im Leerlauf wird dafür mehr Speicher belegt."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Para dictar más rápido varias veces seguidas, elige Neural Engine y No descargar nunca GigaAM de la memoria. Core ML se prepara al cargar el modelo; hasta entonces, el reconocimiento puede usar la CPU. En una prueba con un M3 Pro, el proceso inactivo con el modelo preparado usó unos 310 MiB de memoria física. El consumo varía según el Mac."
+            "value": "Para usar el Neural Engine, recomendamos «No descargar nunca GigaAM de la memoria». Así se evita volver a preparar Core ML tras una pausa, pero se usa más memoria durante la inactividad."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "繰り返し音声入力をすばやく行うには、Neural Engineと「GigaAMを常にメモリに保持」を選びます。モデルを読み込むとCore MLの準備が始まり、準備が終わるまではCPUで認識することがあります。M3 Proでの測定例では、準備済みのモデルを保持した待機中のプロセスが約310 MiBの物理メモリを使用しました。使用量はMacによって異なります。"
+            "value": "Neural Engineを使う場合は、「GigaAMを常にメモリに保持」をおすすめします。待機中のメモリ使用量は増えますが、音声入力を再開するときにCore MLを再度準備する必要がなくなります。"
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Если часто диктуете, выберите Neural Engine и «Не выгружать GigaAM», чтобы распознавание начиналось быстрее. Core ML прогревается при загрузке модели; до готовности распознавание может идти на CPU. В одном замере на M3 Pro процесс с прогретой моделью в простое занимал около 310 МиБ физической памяти. Расход зависит от Mac."
+            "value": "При использовании Neural Engine рекомендуем выбрать «Не выгружать GigaAM». Тогда после паузы не придётся заново подготавливать Core ML, но модель будет занимать память между записями."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "若想加快连续多次听写，请选择 Neural Engine 和“始终将 GigaAM 保留在内存中”。Core ML 会在加载模型时进行预热；就绪前，识别可能使用 CPU。在一次 M3 Pro 测试中，持有已预热模型的空闲进程占用了约 310 MiB 物理内存。内存占用因 Mac 而异。"
+            "value": "使用神经网络引擎时，建议选择“始终将 GigaAM 保留在内存中”。这样在暂停后无需重新准备 Core ML，但闲置时会占用更多内存。"
           }
         }
       }
