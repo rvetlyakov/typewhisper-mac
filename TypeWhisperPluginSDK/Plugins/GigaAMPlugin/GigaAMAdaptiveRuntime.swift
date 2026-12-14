@@ -111,7 +111,6 @@ final class GigaAMAdaptiveRuntime: @unchecked Sendable {
     private static func predict(_ mel: [Float], frames: Int, profile: GigaAMAdaptiveProfile, model: MLModel) throws -> [Float] {
         let capacity = profile.rawValue
         let bins = GigaAMAdaptivePolicy.melBins
-        let width = GigaAMAdaptivePolicy.encoderWidth
         let features = try MLMultiArray(shape: [1, NSNumber(value: bins), NSNumber(value: capacity)], dataType: .float16)
         let mask = try MLMultiArray(shape: [1, NSNumber(value: capacity)], dataType: .float16)
         features.withUnsafeMutableBufferPointer(ofType: Float16.self) { buffer, strides in
@@ -126,18 +125,28 @@ final class GigaAMAdaptiveRuntime: @unchecked Sendable {
         }
         let input = try MLDictionaryFeatureProvider(dictionary: ["features": features, "mask": mask])
         let prediction = try model.prediction(from: input)
-        guard let encoded = prediction.featureValue(for: "encoded")?.multiArrayValue,
-              encoded.dataType == .float16,
-              encoded.shape.map(\.intValue) == [1, width, capacity / 4] else {
+        guard let encoded = prediction.featureValue(for: "encoded")?.multiArrayValue else {
+            throw GigaAMAdaptiveError.invalidTensor
+        }
+        return try unpackEncoderOutput(encoded, frames: frames, profile: profile)
+    }
+
+    static func unpackEncoderOutput(_ encoded: MLMultiArray, frames: Int, profile: GigaAMAdaptiveProfile) throws -> [Float] {
+        let width = GigaAMAdaptivePolicy.encoderWidth
+        guard frames > 0, frames <= profile.rawValue, encoded.dataType == .float16,
+              encoded.shape.map(\.intValue) == [1, width, profile.rawValue / 4] else {
             throw GigaAMAdaptiveError.invalidTensor
         }
         let outputFrames = (frames + 3) / 4
         let strides = encoded.strides.map(\.intValue)
-        return encoded.withUnsafeBufferPointer(ofType: Float16.self) { buffer in
+        return try encoded.withUnsafeBufferPointer(ofType: Float16.self) { buffer in
             var values = [Float](repeating: 0, count: width * outputFrames)
             for w in 0..<width {
                 for f in 0..<outputFrames {
-                    values[w * outputFrames + f] = Float(buffer[w * strides[1] + f * strides[2]])
+                    let value = buffer[w * strides[1] + f * strides[2]]
+                    // A non-finite frame can otherwise decode as silence and bypass ONNX fallback.
+                    guard value.isFinite else { throw GigaAMAdaptiveError.invalidTensor }
+                    values[w * outputFrames + f] = Float(value)
                 }
             }
             return values

@@ -106,10 +106,12 @@ It checks the pinned SHA-256 digests of the files it uses, compiles the encoder
 to a persistent cache, then loads and primes the short and main functions off
 the host inference gate. Both must be ready before requests take the Core ML
 path. A compiled graph that fails to load or warm is replaced from the validated
-source once; failure of that retry leaves local ONNX active. An inference error
-can fall back to ONNX while no nonempty progress has been delivered. Batch
-calls without a progress observer can retry the full recording on ONNX. Model
-unload invalidates pending preparation. The compiled disk cache survives unload.
+source once; failure of that retry leaves local ONNX active. Invalid encoder
+shapes and non-finite values in active frames count as inference errors, not
+silence. Inference errors can fall back to ONNX while no nonempty progress
+has been delivered. Batch calls without a progress observer can retry the
+full recording on ONNX. Unloading the model invalidates pending preparation
+but preserves the compiled disk cache.
 
 ### Model residency
 

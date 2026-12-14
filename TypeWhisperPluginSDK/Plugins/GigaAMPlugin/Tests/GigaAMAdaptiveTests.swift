@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreML
 import Foundation
 import XCTest
 @testable import GigaAMPlugin
@@ -49,6 +50,30 @@ final class GigaAMAdaptiveTests: XCTestCase {
         XCTAssertEqual(GigaAMAdaptivePolicy.profile(frameCount: 1_024), .main)
         XCTAssertNil(GigaAMAdaptivePolicy.profile(frameCount: 1_025))
         XCTAssertNil(GigaAMAdaptivePolicy.profile(frameCount: 0))
+    }
+
+    func testInvalidEncoderValuesRejectTheResultButNotUnusedPadding() throws {
+        guard #available(macOS 15, *) else { throw XCTSkip("Multifunction Core ML needs macOS 15") }
+        let encoded = try MLMultiArray(shape: [1, 768, 128], dataType: .float16)
+        // Five input frames produce two valid encoder frames per channel.
+        encoded.withUnsafeMutableBufferPointer(ofType: Float16.self) { buffer, strides in
+            for w in 0..<768 {
+                for f in 0..<128 {
+                    buffer[w * strides[1] + f * strides[2]] = f < 2 ? Float16(f) : .nan
+                }
+            }
+        }
+        let values = try GigaAMAdaptiveRuntime.unpackEncoderOutput(encoded, frames: 5, profile: .short)
+        XCTAssertEqual(values.count, 768 * 2)
+        XCTAssertEqual(Array(values.suffix(2)), [0, 1])
+        for invalid in [Float16.nan, .infinity, -.infinity] {
+            encoded.withUnsafeMutableBufferPointer(ofType: Float16.self) { buffer, strides in
+                buffer[767 * strides[1] + strides[2]] = invalid
+            }
+            XCTAssertThrowsError(try GigaAMAdaptiveRuntime.unpackEncoderOutput(encoded, frames: 5, profile: .short)) {
+                guard case GigaAMAdaptiveError.invalidTensor = $0 else { return XCTFail("Expected an invalid tensor") }
+            }
+        }
     }
 
     func testShortRecordingDoesNotWaitForMaximum() throws {
