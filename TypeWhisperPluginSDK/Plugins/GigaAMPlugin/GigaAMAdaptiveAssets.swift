@@ -39,9 +39,16 @@ struct GigaAMAdaptiveAssets {
             let handle = try FileHandle(forReadingFrom: url)
             defer { try? handle.close() }
             var hash = SHA256()
-            while let data = try handle.read(upToCount: 1_048_576), !data.isEmpty {
-                try Task.checkCancellation()
-                hash.update(data: data)
+            // FileHandle can keep autoreleased buffers alive for the entire preparation task.
+            // Drain each chunk before reading the next one, including for large encoder weights.
+            while true {
+                let hasChunk = try autoreleasepool {
+                    guard let data = try handle.read(upToCount: 1_048_576), !data.isEmpty else { return false }
+                    try Task.checkCancellation()
+                    hash.update(data: data)
+                    return true
+                }
+                if !hasChunk { break }
             }
             let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
             guard actual == expected else { throw GigaAMAdaptiveError.invalidAsset(path) }
