@@ -2117,16 +2117,12 @@ final class TypeWhisperIntegrationTests: XCTestCase {
         XCTAssertEqual(goodHeaderToken.status, 200)
     }
 
-    func testLocalAPIAuthenticatorEnforcesTokenOnlyWhenEnabled() {
-        let authenticator = LocalAPIAuthenticator(initialToken: "test-token", requiresAuthentication: false)
-
-        XCTAssertEqual(authenticator.authenticationRequirement(), .disabled)
-
-        authenticator.setRequiresAuthentication(true)
-        XCTAssertEqual(authenticator.authenticationRequirement(), .required(token: "test-token"))
-
-        authenticator.setRequiresAuthentication(false)
-        XCTAssertEqual(authenticator.authenticationRequirement(), .disabled)
+    func testLocalAPIAuthenticatorAlwaysRequiresTheToken() {
+        XCTAssertEqual(
+            LocalAPIAuthenticator(initialToken: "test-token").authenticationRequirement(),
+            .required(token: "test-token")
+        )
+        XCTAssertEqual(LocalAPIAuthenticator().authenticationRequirement(), .required(token: nil))
     }
 
     func testRouterRejectsProtectedRoutesWhileTheRequiredTokenIsMissing() async {
@@ -2240,24 +2236,17 @@ final class TypeWhisperIntegrationTests: XCTestCase {
         }
     }
 
-    func testStoppedHTTPServerDoesNotReportItsCancellation() throws {
+    func testStoppedHTTPServerDoesNotReportItsCancellation() async throws {
         let server = HTTPServer(router: APIRouter())
-        let states = OSAllocatedUnfairLock<[Bool]>(initialState: [])
-        let ready = expectation(description: "listener ready")
-        server.onStateChange = { running in
-            states.withLock { $0.append(running) }
-            if running { ready.fulfill() }
-        }
+        let reportedStop = OSAllocatedUnfairLock(initialState: false)
+        server.onUnexpectedStop = { reportedStop.withLock { $0 = true } }
 
-        try server.start(port: UInt16.random(in: 40_000...49_000))
-        wait(for: [ready], timeout: 5)
+        try await server.start(port: 0)
         server.stop()
 
         // The cancelled listener would report on the server queue right after stop().
-        let settled = expectation(description: "server queue settled")
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { settled.fulfill() }
-        wait(for: [settled], timeout: 2)
-        XCTAssertEqual(states.withLock { $0 }, [true])
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertFalse(reportedStop.withLock { $0 })
     }
 
     func testSafariExtensionReadsTheConnectionOfItsOwnApp() throws {
@@ -2288,25 +2277,138 @@ final class TypeWhisperIntegrationTests: XCTestCase {
         XCTAssertNil(SafariExtensionConnection.load(from: devURL), "an empty token is no connection")
     }
 
-    func testAPITokenIsRequiredByDefaultButExistingTokenlessServersKeepRunning() throws {
-        let freshDefaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
-        XCTAssertTrue(LocalAPIAuthenticator.storedRequiresAuthentication(freshDefaults))
-        freshDefaults.set(true, forKey: UserDefaultsKeys.apiServerEnabled)
-        XCTAssertTrue(
-            LocalAPIAuthenticator.storedRequiresAuthentication(freshDefaults),
-            "Enabling the server later must not drop the token requirement"
+    @MainActor
+    func testServersThatRanWithoutATokenRequireItAndShowTheNoticeOnce() throws {
+        func makeViewModel(_ defaults: UserDefaults) -> APIServerViewModel {
+            APIServerViewModel(
+                httpServer: HTTPServer(router: APIRouter()),
+                apiAuthenticator: LocalAPIAuthenticator(initialToken: "test-token"),
+                defaults: defaults
+            )
+        }
+        func makeDefaults(enabled: Bool, requiresToken: Bool?) throws -> UserDefaults {
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
+            defaults.set(enabled, forKey: UserDefaultsKeys.apiServerEnabled)
+            if let requiresToken {
+                defaults.set(requiresToken, forKey: UserDefaultsKeys.apiServerRequiresAuthentication)
+            }
+            return defaults
+        }
+
+        // Turned the requirement off, or ran the server before the token existed.
+        for defaults in [
+            try makeDefaults(enabled: true, requiresToken: false),
+            try makeDefaults(enabled: false, requiresToken: false),
+            try makeDefaults(enabled: true, requiresToken: nil),
+        ] {
+            let viewModel = makeViewModel(defaults)
+            XCTAssertTrue(viewModel.showsTokenRequirementNotice)
+            XCTAssertTrue(defaults.bool(forKey: UserDefaultsKeys.apiServerRequiresAuthentication))
+            XCTAssertTrue(makeViewModel(defaults).showsTokenRequirementNotice, "The notice stays until dismissed")
+
+            viewModel.dismissTokenRequirementNotice()
+            XCTAssertFalse(viewModel.showsTokenRequirementNotice)
+            XCTAssertFalse(makeViewModel(defaults).showsTokenRequirementNotice)
+        }
+
+        // Already required the token, or never used the server.
+        let fresh = try makeDefaults(enabled: false, requiresToken: nil)
+        for defaults in [try makeDefaults(enabled: true, requiresToken: true), fresh] {
+            XCTAssertFalse(makeViewModel(defaults).showsTokenRequirementNotice)
+        }
+        fresh.set(true, forKey: UserDefaultsKeys.apiServerEnabled)
+        XCTAssertFalse(
+            makeViewModel(fresh).showsTokenRequirementNotice,
+            "Turning the server on later is not a change for the user"
         )
+    }
 
-        let existingServerDefaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
-        existingServerDefaults.set(true, forKey: UserDefaultsKeys.apiServerEnabled)
-        XCTAssertFalse(LocalAPIAuthenticator.storedRequiresAuthentication(existingServerDefaults))
-        existingServerDefaults.set(false, forKey: UserDefaultsKeys.apiServerEnabled)
-        XCTAssertFalse(LocalAPIAuthenticator.storedRequiresAuthentication(existingServerDefaults))
+    @MainActor
+    func testDiscoveryFilesExistOnlyWhileTheServerHoldsThePort() async throws {
+        let directory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(directory) }
+        let discoveryFile = directory.appendingPathComponent("api-discovery.json")
+        let portFile = directory.appendingPathComponent("api-port")
+        let router = APIRouter()
+        router.register("GET", "/v1/status") { _ in .json(["status": "ready"]) }
+        let viewModel = APIServerViewModel(
+            httpServer: HTTPServer(router: router),
+            apiAuthenticator: LocalAPIAuthenticator(tokenLoader: { nil }, tokenSaver: { _ in }),
+            defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)),
+            discoveryDirectory: directory
+        )
+        defer { viewModel.stopServerAndCancelActiveRequests() }
+        func waitUntil(_ condition: () -> Bool) async throws {
+            for _ in 0..<250 where !condition() {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertTrue(condition())
+        }
+        func discoveredToken() throws -> String? {
+            let document = try JSONSerialization.jsonObject(with: Data(contentsOf: discoveryFile)) as? [String: Any]
+            return document?["token"] as? String
+        }
 
-        let optedInDefaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
-        optedInDefaults.set(true, forKey: UserDefaultsKeys.apiServerEnabled)
-        optedInDefaults.set(true, forKey: UserDefaultsKeys.apiServerRequiresAuthentication)
-        XCTAssertTrue(LocalAPIAuthenticator.storedRequiresAuthentication(optedInDefaults))
+        // Another process holds the port, and an earlier run left its files behind.
+        let squatter = HTTPServer(router: APIRouter())
+        try await squatter.start(port: 0)
+        viewModel.port = try XCTUnwrap(squatter.port)
+        try Data("{\"port\":1,\"token\":\"stale\"}".utf8).write(to: discoveryFile)
+        try Data("1".utf8).write(to: portFile)
+
+        viewModel.startServer()
+        try await waitUntil { viewModel.errorMessage != nil }
+        XCTAssertFalse(viewModel.isRunning)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: discoveryFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: portFile.path))
+
+        squatter.stop()
+        viewModel.startServer()
+        try await waitUntil { viewModel.isRunning }
+        let token = try XCTUnwrap(try discoveredToken())
+        XCTAssertEqual(token, viewModel.currentAPIToken)
+        let permissions = try FileManager.default.attributesOfItem(atPath: discoveryFile.path)[.posixPermissions]
+        XCTAssertEqual(permissions as? Int, 0o600)
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:\(viewModel.port)/v1/status"))
+        let (_, response) = try await session.data(from: url)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+
+        viewModel.renewToken()
+        try await waitUntil { (try? discoveredToken()) != token }
+        XCTAssertNotEqual(viewModel.currentAPIToken, token)
+        XCTAssertEqual(try discoveredToken(), viewModel.currentAPIToken)
+
+        viewModel.stopServer()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: discoveryFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: portFile.path))
+
+        // A token renewed while the server starts is the one in the file.
+        let renewed = viewModel.currentAPIToken
+        viewModel.startServer()
+        viewModel.renewToken()
+        try await waitUntil { viewModel.isRunning && viewModel.currentAPIToken != renewed }
+        try await waitUntil { (try? discoveredToken()) == viewModel.currentAPIToken }
+
+        // The port file cannot be written after the discovery file was.
+        // A renewal then stops the server and removes the file, which
+        // would otherwise keep the token that no longer works.
+        try FileManager.default.removeItem(at: portFile)
+        try FileManager.default.createDirectory(at: portFile, withIntermediateDirectories: true)
+        try Data().write(to: portFile.appendingPathComponent("blocked"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: portFile.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: portFile.path) }
+        viewModel.renewToken()
+        try await waitUntil { !viewModel.isRunning }
+        XCTAssertNotNil(viewModel.errorMessage)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: discoveryFile.path))
+
+        // A start fails the same way and leaves no file with the token either.
+        viewModel.startServer()
+        try await waitUntil { viewModel.errorMessage != nil }
+        XCTAssertFalse(viewModel.isRunning)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: discoveryFile.path))
     }
 
     private static func apiRequest(
@@ -2320,7 +2422,6 @@ final class TypeWhisperIntegrationTests: XCTestCase {
     func testLocalAPIAuthenticatorDefersKeychainReadOffMainThread() async throws {
         let probe = KeychainTokenProbe()
         let authenticator = LocalAPIAuthenticator(
-            requiresAuthentication: true,
             tokenLoader: { probe.load() },
             tokenSaver: { probe.save($0) }
         )
@@ -4530,24 +4631,112 @@ final class TypeWhisperIntegrationTests: XCTestCase {
         let missingJSON = try Self.jsonObject(missingResponse)
 
         XCTAssertEqual(missingResponse.status, 400)
-        XCTAssertEqual((missingJSON["error"] as? [String: Any])?["message"] as? String, "File not found")
+        XCTAssertEqual(
+            (missingJSON["error"] as? [String: Any])?["message"] as? String,
+            APIHandlers.localFileUnavailableMessage
+        )
 
+        // A path that is not audio gets the same answer whether it exists or
+        // not, so the endpoint cannot be used to probe for other files.
         let unsupportedURL = audioDirectory.appendingPathComponent("notes.txt")
         try "not audio".write(to: unsupportedURL, atomically: true, encoding: .utf8)
+        let absentURL = audioDirectory.appendingPathComponent("absent.txt")
 
-        let unsupportedResponse = await router.route(
-            HTTPRequest(
+        var answers: [NSDictionary] = []
+        for url in [unsupportedURL, absentURL] {
+            let response = await router.route(
+                HTTPRequest(
+                    method: "POST",
+                    path: "/v1/transcribe/local-file",
+                    queryParams: [:],
+                    headers: ["content-type": "application/json"],
+                    body: try JSONSerialization.data(withJSONObject: ["path": url.path])
+                )
+            )
+            XCTAssertEqual(response.status, 400)
+            answers.append(try Self.jsonObject(response) as NSDictionary)
+        }
+
+        XCTAssertEqual(answers[0], answers[1])
+        XCTAssertEqual(answers[0], missingJSON as NSDictionary)
+    }
+
+    func testTranscribeEndpointsLimitAudioLengthAndRunningTranscriptions() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        let audioDirectory = try TestSupport.makeTemporaryDirectory()
+        var context: APIContext?
+        defer {
+            context = nil
+            TestSupport.remove(appSupportDirectory)
+            TestSupport.remove(audioDirectory)
+        }
+
+        let limiter = TextProcessingLimiter(perClient: 1, overall: 1, perMinute: .max)
+        context = await MainActor.run {
+            Self.makeAPIContext(
+                appSupportDirectory: appSupportDirectory,
+                withMockTranscriptionPlugin: true,
+                maxAudioDuration: 1,
+                transcriptionLimiter: limiter
+            )
+        }
+        let router = try XCTUnwrap(context?.router)
+        func transcribe(seconds: Int, upload: Bool) async throws -> HTTPResponse {
+            let wav = WavEncoder.encode(Array(repeating: Float(0), count: 16_000 * seconds))
+            if upload {
+                return await router.route(HTTPRequest(
+                    method: "POST",
+                    path: "/v1/transcribe",
+                    queryParams: [:],
+                    headers: ["content-type": "audio/wav"],
+                    body: wav
+                ))
+            }
+            let url = audioDirectory.appendingPathComponent("\(seconds)-seconds.wav")
+            try wav.write(to: url)
+            return await router.route(HTTPRequest(
                 method: "POST",
                 path: "/v1/transcribe/local-file",
                 queryParams: [:],
                 headers: ["content-type": "application/json"],
-                body: try JSONSerialization.data(withJSONObject: ["path": unsupportedURL.path])
-            )
-        )
-        let unsupportedJSON = try Self.jsonObject(unsupportedResponse)
+                body: try JSONSerialization.data(withJSONObject: ["path": url.path])
+            ))
+        }
 
-        XCTAssertEqual(unsupportedResponse.status, 400)
-        XCTAssertEqual((unsupportedJSON["error"] as? [String: Any])?["message"] as? String, "Unsupported audio format")
+        for upload in [true, false] {
+            let tooLong = try await transcribe(seconds: 2, upload: upload)
+            XCTAssertEqual(tooLong.status, 413)
+            XCTAssertEqual((try Self.jsonObject(tooLong)["error"] as? [String: Any])?["code"] as? String, "audio_too_long")
+
+            let withinLimit = try await transcribe(seconds: 1, upload: upload)
+            XCTAssertEqual(withinLimit.status, 200, String(decoding: withinLimit.body, as: UTF8.self))
+
+            // Another transcription of the same client is still running.
+            let slotTaken = await limiter.acquire(client: "local")
+            XCTAssertNil(slotTaken)
+            let busy = try await transcribe(seconds: 1, upload: upload)
+            XCTAssertEqual(busy.status, 429)
+            await limiter.release(client: "local")
+        }
+    }
+
+    func testAudioLoaderStopsAtTheDurationLimit() async throws {
+        let directory = try TestSupport.makeTemporaryDirectory()
+        defer { TestSupport.remove(directory) }
+        let url = directory.appendingPathComponent("two-seconds.wav")
+        try WavEncoder.encode(Array(repeating: Float(0), count: 32_000)).write(to: url)
+
+        let withinLimit = try await AudioFileService().loadAudioSamples(from: url, maxDuration: 2)
+        XCTAssertEqual(withinLimit.count, 32_000)
+        let unlimited = try await AudioFileService().loadAudioSamples(from: url)
+        XCTAssertEqual(unlimited.count, 32_000)
+
+        do {
+            _ = try await AudioFileService().loadAudioSamples(from: url, maxDuration: 1.5)
+            XCTFail("Audio beyond the limit must not be decoded")
+        } catch AudioFileService.AudioFileError.tooLong(let maxDuration) {
+            XCTAssertEqual(maxDuration, 1.5)
+        }
     }
 
     func testTranscribeEndpointRejectsMixedLanguageAndHints() async throws {
@@ -7466,6 +7655,39 @@ final class TypeWhisperIntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testPasteThatLandsWhileTheFieldIsClassifiedCountsAsVerified() async throws {
+        let service = TextInsertionService()
+        let field = AXUIElementCreateApplication(1)
+        let window = AXUIElementCreateApplication(2)
+        let pasteboard = NSPasteboard.withUniqueName()
+        var pasted = false
+        var classifiedAfterPaste = false
+        service.accessibilityGrantedOverride = true
+        service.pasteboardProvider = { pasteboard }
+        service.captureActiveAppOverride = { ("Native host", "com.example.nativehost", nil) }
+        service.focusedTextElementOverride = { field }
+        service.accessibilityRoleOverride = { element in
+            if pasted { classifiedAfterPaste = true }
+            return element == field ? "AXTextField" : "AXWindow"
+        }
+        service.accessibilityParentOverride = { $0 == field ? window : nil }
+        // The paste lands only once the field is classified, after every polling read.
+        service.focusedTextStateOverride = { _ in
+            classifiedAfterPaste
+                ? (value: "Hello world", selectedText: "", selectedRange: NSRange(location: 11, length: 0))
+                : (value: "", selectedText: "", selectedRange: NSRange(location: 0, length: 0))
+        }
+        service.pasteVerificationAttempts = 0
+        service.pasteSimulatorOverride = { pasted = true }
+
+        let result = try await service.insertText("Hello world", detectMissedTextField: true)
+
+        XCTAssertTrue(classifiedAfterPaste)
+        XCTAssertEqual(result, .pasted(verification: .verified))
+        XCTAssertFalse(result.missedTextField)
+    }
+
+    @MainActor
     func testFocusedEditableWebDocumentDoesNotReportMissedTextField() async throws {
         // Mail's message body is a focused AXWebArea with a settable value that stays "" while
         // the pasted text lands in its children.
@@ -7560,6 +7782,55 @@ final class TypeWhisperIntegrationTests: XCTestCase {
 
         XCTAssertEqual(result, .pasted(verification: .unverified(.focusedTextUnchanged)))
         XCTAssertTrue(result.missedTextField)
+    }
+
+    /// #2181: a dictation no longer waits for the verification of a readable field. A missing
+    /// field needs no polling and is still reported at once.
+    @MainActor
+    func testDeferredMissedTextFieldDetectionReturnsBeforeVerifyingReadableField() async throws {
+        let service = TextInsertionService()
+        let pasteboard = NSPasteboard.withUniqueName()
+        let element = AXUIElementCreateSystemWide()
+        let window = AXUIElementCreateApplication(1)
+        var focusedElement: AXUIElement? = element
+        var stateReadsAfterPaste = 0
+        var pasted = false
+        service.accessibilityGrantedOverride = true
+        service.pasteboardProvider = { pasteboard }
+        service.captureActiveAppOverride = { ("Native host", "com.example.nativehost", nil) }
+        service.pasteVerificationAttempts = 2
+        service.pasteVerificationPollingDelay = .milliseconds(1)
+        service.focusedTextElementOverride = { focusedElement }
+        service.accessibilityRoleOverride = { _ in "AXWindow" }
+        service.accessibilityParentOverride = { $0 == element ? window : nil }
+        service.focusedTextStateOverride = { _ in
+            if pasted { stateReadsAfterPaste += 1 }
+            return (value: "Before", selectedText: nil, selectedRange: NSRange(location: 6, length: 0))
+        }
+        service.pasteSimulatorOverride = { pasted = true }
+
+        let result = try await service.insertText(
+            "Hello",
+            detectMissedTextField: true,
+            deferMissedTextFieldDetection: true
+        )
+
+        XCTAssertEqual(result, .pasted(verification: .notAwaited))
+        XCTAssertEqual(stateReadsAfterPaste, 0)
+        let verificationTask = try XCTUnwrap(service.lastDeferredPasteVerification)
+        let verification = await verificationTask.value
+        XCTAssertEqual(verification, .unverified(.focusedTextUnchanged))
+        XCTAssertGreaterThan(stateReadsAfterPaste, 0)
+
+        focusedElement = nil
+        let missingFieldResult = try await service.insertText(
+            "Hello",
+            detectMissedTextField: true,
+            deferMissedTextFieldDetection: true
+        )
+
+        XCTAssertEqual(missingFieldResult, .pasted(verification: .unverified(.noFocusedTextElement)))
+        XCTAssertNil(service.lastDeferredPasteVerification)
     }
 
     @MainActor
@@ -8173,6 +8444,7 @@ final class TypeWhisperIntegrationTests: XCTestCase {
         service.captureActiveAppOverride = { ("Terminal", "com.apple.Terminal", nil) }
         service.terminalPasteFallbackRestoreDelay = .milliseconds(80)
         service.verifiedRestoreGraceDelay = .milliseconds(1)
+        service.pasteVerificationPollingDelay = .milliseconds(5)
 
         let pasteStarted = expectation(description: "terminal synthetic paste started")
         var pasteCount = 0
@@ -8180,31 +8452,128 @@ final class TypeWhisperIntegrationTests: XCTestCase {
             pasteCount += 1
             pasteStarted.fulfill()
         }
+        // The prompt redraws before the terminal read the pasteboard (#677): the field changed,
+        // but it does not show the pasted text.
         service.focusedTextStateOverride = { _ in
             if pasteCount == 0 {
-                return (value: "", selectedText: nil, selectedRange: NSRange(location: 0, length: 0))
+                return (value: "$ ", selectedText: nil, selectedRange: NSRange(location: 2, length: 0))
             }
-            return (value: "Hello", selectedText: nil, selectedRange: NSRange(location: 5, length: 0))
+            return (value: "(main) $ ", selectedText: nil, selectedRange: NSRange(location: 9, length: 0))
         }
 
         pasteboard.clearContents()
         pasteboard.setString("Existing", forType: .string)
 
         let insertionTask = Task {
-            try await service.insertText("Hello", preserveClipboard: true)
+            try await service.insertText("Hello there", preserveClipboard: true)
         }
 
         await fulfillment(of: [pasteStarted], timeout: 1.0)
-        XCTAssertEqual(pasteboard.string(forType: .string), "Hello")
+        XCTAssertEqual(pasteboard.string(forType: .string), "Hello there")
 
         try await Task.sleep(for: .milliseconds(20))
-        XCTAssertEqual(pasteboard.string(forType: .string), "Hello")
+        XCTAssertEqual(pasteboard.string(forType: .string), "Hello there")
 
         let result = try await insertionTask.value
         XCTAssertEqual(result, .pasted(verification: .notAwaited))
         let restoreVerification = await service.waitForPendingClipboardRestore()
         XCTAssertEqual(restoreVerification, .verified)
         XCTAssertEqual(pasteboard.string(forType: .string), "Existing")
+    }
+
+    @MainActor
+    func testTerminalRestoresClipboardOnceItShowsThePastedText() async throws {
+        // Rich text output pastes the plain text without its Markdown.
+        for (text, outputFormat) in [("Hello there, friend", nil), ("**Hello there, friend**", "rtf")] as [(String, String?)] {
+            let service = TextInsertionService()
+            let pasteboard = NSPasteboard.withUniqueName()
+            let element = AXUIElementCreateSystemWide()
+            service.accessibilityGrantedOverride = true
+            service.pasteboardProvider = { pasteboard }
+            service.focusedTextElementOverride = { element }
+            service.captureActiveAppOverride = { ("Ghostty", "com.mitchellh.ghostty", nil) }
+            service.terminalPasteFallbackRestoreDelay = .seconds(5)
+            service.pasteVerificationPollingDelay = .milliseconds(5)
+
+            var pasteCount = 0
+            var readsAfterPaste = 0
+            service.pasteSimulatorOverride = { pasteCount += 1 }
+            // A redraw changes the field first; the shell echoes the paste a few reads later.
+            service.focusedTextStateOverride = { _ in
+                guard pasteCount > 0 else {
+                    return (value: "$ ", selectedText: nil, selectedRange: NSRange(location: 2, length: 0))
+                }
+                readsAfterPaste += 1
+                if readsAfterPaste < 4 {
+                    return (value: "(main) $ ", selectedText: nil, selectedRange: NSRange(location: 9, length: 0))
+                }
+                return (value: "(main) $ Hello there, friend", selectedText: nil, selectedRange: NSRange(location: 28, length: 0))
+            }
+
+            pasteboard.clearContents()
+            pasteboard.setString("Existing", forType: .string)
+
+            let start = ContinuousClock.now
+            _ = try await service.insertText(text, preserveClipboard: true, outputFormat: outputFormat)
+            let restoreVerification = await service.waitForPendingClipboardRestore()
+
+            XCTAssertEqual(restoreVerification, .verified, text)
+            XCTAssertEqual(pasteboard.string(forType: .string), "Existing", text)
+            XCTAssertGreaterThanOrEqual(readsAfterPaste, 4, text)
+            XCTAssertLessThan(start.duration(to: .now), .seconds(2), text)
+        }
+    }
+
+    func testTerminalTextShowsPasteOnlyForNewOccurrencesOfThePastedText() {
+        let text = "Please rename the build script and run the tests again"
+        // Echoed at the prompt.
+        XCTAssertTrue(TextInsertionService.terminalTextShowsPaste(
+            of: text, before: "$ ", after: "$ \(text)"
+        ))
+        // Wrapped inside a program's input box: the start and the end still match.
+        XCTAssertTrue(TextInsertionService.terminalTextShowsPaste(
+            of: text,
+            before: "│ >                                │",
+            after: "│ > Please rename the build script │\n│   and run the tests again        │"
+        ))
+        // A wrap through the end leaves no proof, so the fixed delay applies.
+        XCTAssertFalse(TextInsertionService.terminalTextShowsPaste(
+            of: text,
+            before: "│ >                          │",
+            after: "│ > Please rename the build  │\n│   script and run the tests │\n│   again                    │"
+        ))
+        // The end before the start is no proof either.
+        XCTAssertFalse(TextInsertionService.terminalTextShowsPaste(
+            of: text, before: "$ ", after: "$ run the tests again\n$ Please rename the build"
+        ))
+        // Unrelated output that repeats only the start is no proof either.
+        XCTAssertFalse(TextInsertionService.terminalTextShowsPaste(
+            of: text, before: "$ ", after: "$ echo Please rename it\n"
+        ))
+        // The same dictation is already on screen: only another copy counts.
+        XCTAssertFalse(TextInsertionService.terminalTextShowsPaste(
+            of: text, before: "$ \(text)\n$ ", after: "$ \(text)\n$ "
+        ))
+        XCTAssertTrue(TextInsertionService.terminalTextShowsPaste(
+            of: text, before: "$ \(text)\n$ ", after: "$ \(text)\n$ \(text)"
+        ))
+        // A long scrollback that holds an earlier copy far above the prompt.
+        let scrollback = "$ \(text)\n" + String(repeating: "build output line\n", count: 2_000) + "$ "
+        XCTAssertTrue(TextInsertionService.terminalTextShowsPaste(
+            of: text, before: scrollback, after: scrollback + text
+        ))
+        XCTAssertFalse(TextInsertionService.terminalTextShowsPaste(
+            of: text, before: scrollback, after: scrollback + "ls\n"
+        ))
+        // A redraw without the text, and text too short to tell apart from other output.
+        XCTAssertFalse(TextInsertionService.terminalTextShowsPaste(
+            of: text, before: "$ ", after: "(main) $ "
+        ))
+        XCTAssertFalse(TextInsertionService.terminalTextShowsPaste(of: "ok", before: "$ ", after: "$ ok"))
+        XCTAssertFalse(TextInsertionService.terminalTextShowsPaste(of: "git", before: "$ ", after: "digital\n$ "))
+        XCTAssertFalse(TextInsertionService.terminalTextShowsPaste(
+            of: "git status", before: "$ ", after: "$ git status"
+        ))
     }
 
     @MainActor
@@ -12226,6 +12595,10 @@ final class TypeWhisperIntegrationTests: XCTestCase {
         // Simulate the indicator timeout while URL/history persistence is still blocked.
         context.dictationViewModel.state = .idle
         let undo = context.dictationViewModel.dictationUndoService
+        // A paste records its snapshot once its verification ends, after the dictation (#2181).
+        for _ in 0..<100 where undo.snapshot == nil {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
         let snapshot = try XCTUnwrap(undo.snapshot)
         let processed = value
         XCTAssertNotEqual(processed, raw)
@@ -13697,6 +14070,181 @@ final class TypeWhisperIntegrationTests: XCTestCase {
         )
     }
 
+    /// #2181: the dictation finishes without waiting for the verification of a readable field,
+    /// and a paste that missed that field still offers the transcript once the check ends.
+    @MainActor
+    func testDictationOffersTranscriptAfterDeferredVerificationOfUnchangedField() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        let preserveClipboardKey = UserDefaultsKeys.preserveClipboard
+        let liveFieldKey = UserDefaultsKeys.liveFieldTranscriptEnabled
+        let originalPreserveClipboard = UserDefaults.standard.object(forKey: preserveClipboardKey)
+        let originalLiveFieldSetting = UserDefaults.standard.object(forKey: liveFieldKey)
+        var dictationContext: DictationContext?
+        defer {
+            dictationContext = nil
+            Self.restoreUserDefault(originalPreserveClipboard, forKey: preserveClipboardKey)
+            Self.restoreUserDefault(originalLiveFieldSetting, forKey: liveFieldKey)
+            TestSupport.remove(appSupportDirectory)
+        }
+
+        UserDefaults.standard.set(false, forKey: preserveClipboardKey)
+        UserDefaults.standard.set(false, forKey: liveFieldKey)
+
+        dictationContext = Self.makeDictationContext(appSupportDirectory: appSupportDirectory)
+        let context = try XCTUnwrap(dictationContext)
+        context.dictationViewModel.preserveClipboard = false
+        context.dictationViewModel.soundFeedbackEnabled = false
+        context.dictationViewModel.spokenFeedbackEnabled = false
+        let pasteboard = NSPasteboard.withUniqueName()
+        let element = AXUIElementCreateSystemWide()
+        let window = AXUIElementCreateApplication(1)
+        var pastedTexts: [String] = []
+        context.textInsertionService.pasteboardProvider = { pasteboard }
+        context.textInsertionService.captureActiveAppOverride = { ("Notes", "com.apple.Notes", nil) }
+        context.textInsertionService.accessibilityGrantedOverride = true
+        context.textInsertionService.selectedTextOverride = { nil }
+        // The verification polls the unchanged field until the test cancels it.
+        context.textInsertionService.pasteVerificationAttempts = .max
+        context.textInsertionService.pasteVerificationPollingDelay = .milliseconds(10)
+        context.textInsertionService.pendingPasteSettleWindow = .milliseconds(1)
+        context.textInsertionService.focusedTextElementOverride = { element }
+        context.textInsertionService.accessibilityRoleOverride = { _ in "AXWindow" }
+        context.textInsertionService.accessibilityParentOverride = { $0 == element ? window : nil }
+        context.textInsertionService.focusedTextStateOverride = { _ in
+            (value: "Draft", selectedText: nil, selectedRange: NSRange(location: 5, length: 0))
+        }
+        context.textInsertionService.pasteSimulatorOverride = {
+            pastedTexts.append(pasteboard.string(forType: .string) ?? "")
+        }
+        context.audioRecordingService.hasMicrophonePermissionOverride = true
+        context.audioRecordingService.inputAvailabilityOverride = { _ in true }
+        context.audioRecordingService.startRecordingOverride = {}
+        context.audioRecordingService.stopRecordingOverride = { _ in
+            Array(repeating: 0.25, count: Int(AudioRecordingService.targetSampleRate))
+        }
+        let noTextFieldMessage = try TestSupport.localizedCatalogValueForCurrentLocale(for: "No text field detected")
+        let insertTitle = try TestSupport.localizedCatalogValueForCurrentLocale(for: "Insert")
+        let viewModel = context.dictationViewModel
+
+        let sessionID = viewModel.apiStartRecording()
+        await viewModel.testingWaitForRecordingStart()
+        _ = viewModel.apiStopRecording()
+
+        for _ in 0..<200 {
+            if viewModel.apiDictationSession(id: sessionID)?.status == .completed, viewModel.state == .inserting {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertEqual(viewModel.apiDictationSession(id: sessionID)?.status, .completed)
+        XCTAssertEqual(pastedTexts, [" transcribed"])
+        // The dictation finished while the verification still polls the unchanged field.
+        XCTAssertNil(viewModel.actionFeedbackMessage)
+        let verificationTask = try XCTUnwrap(context.textInsertionService.lastDeferredPasteVerification)
+        verificationTask.cancel()
+        let verification = await verificationTask.value
+        XCTAssertEqual(verification, .unverified(.focusedTextUnchanged))
+        await viewModel.testingWaitForDeferredInsertionFinish()
+
+        XCTAssertTrue(viewModel.actionFeedbackMessage?.hasPrefix(noTextFieldMessage) == true)
+        XCTAssertEqual(viewModel.actionFeedbackActionTitle, insertTitle)
+        XCTAssertNil(viewModel.lastSuccessfulDictationInsertion)
+    }
+
+    /// A dictation started after a paste whose verification still runs owns the indicator, even
+    /// when it is cancelled: the earlier paste does not offer its transcript again (#2181).
+    @MainActor
+    func testDeferredMissedPasteDoesNotOfferTranscriptAfterACancelledDictation() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        let preserveClipboardKey = UserDefaultsKeys.preserveClipboard
+        let liveFieldKey = UserDefaultsKeys.liveFieldTranscriptEnabled
+        let originalPreserveClipboard = UserDefaults.standard.object(forKey: preserveClipboardKey)
+        let originalLiveFieldSetting = UserDefaults.standard.object(forKey: liveFieldKey)
+        var dictationContext: DictationContext?
+        defer {
+            dictationContext = nil
+            Self.restoreUserDefault(originalPreserveClipboard, forKey: preserveClipboardKey)
+            Self.restoreUserDefault(originalLiveFieldSetting, forKey: liveFieldKey)
+            TestSupport.remove(appSupportDirectory)
+        }
+
+        UserDefaults.standard.set(false, forKey: preserveClipboardKey)
+        UserDefaults.standard.set(false, forKey: liveFieldKey)
+
+        dictationContext = Self.makeDictationContext(appSupportDirectory: appSupportDirectory)
+        let context = try XCTUnwrap(dictationContext)
+        context.dictationViewModel.preserveClipboard = false
+        context.dictationViewModel.soundFeedbackEnabled = false
+        context.dictationViewModel.spokenFeedbackEnabled = false
+        let pasteboard = NSPasteboard.withUniqueName()
+        let element = AXUIElementCreateSystemWide()
+        let window = AXUIElementCreateApplication(1)
+        var pastedTexts: [String] = []
+        context.textInsertionService.pasteboardProvider = { pasteboard }
+        context.textInsertionService.captureActiveAppOverride = { ("Notes", "com.apple.Notes", nil) }
+        context.textInsertionService.accessibilityGrantedOverride = true
+        context.textInsertionService.selectedTextOverride = { nil }
+        // The verification polls the unchanged field until the test cancels it.
+        context.textInsertionService.pasteVerificationAttempts = .max
+        context.textInsertionService.pasteVerificationPollingDelay = .milliseconds(10)
+        context.textInsertionService.pendingPasteSettleWindow = .milliseconds(1)
+        context.textInsertionService.focusedTextElementOverride = { element }
+        context.textInsertionService.accessibilityRoleOverride = { _ in "AXWindow" }
+        context.textInsertionService.accessibilityParentOverride = { $0 == element ? window : nil }
+        context.textInsertionService.focusedTextStateOverride = { _ in
+            (value: "Draft", selectedText: nil, selectedRange: NSRange(location: 5, length: 0))
+        }
+        context.textInsertionService.pasteSimulatorOverride = {
+            pastedTexts.append(pasteboard.string(forType: .string) ?? "")
+        }
+        context.audioRecordingService.hasMicrophonePermissionOverride = true
+        context.audioRecordingService.inputAvailabilityOverride = { _ in true }
+        context.audioRecordingService.startRecordingOverride = {}
+        context.audioRecordingService.stopRecordingOverride = { _ in
+            Array(repeating: 0.25, count: Int(AudioRecordingService.targetSampleRate))
+        }
+        let noTextFieldMessage = try TestSupport.localizedCatalogValueForCurrentLocale(for: "No text field detected")
+        let insertTitle = try TestSupport.localizedCatalogValueForCurrentLocale(for: "Insert")
+        let viewModel = context.dictationViewModel
+
+        let sessionID = viewModel.apiStartRecording()
+        await viewModel.testingWaitForRecordingStart()
+        _ = viewModel.apiStopRecording()
+
+        for _ in 0..<200 {
+            if viewModel.apiDictationSession(id: sessionID)?.status == .completed, viewModel.state == .inserting {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertEqual(viewModel.apiDictationSession(id: sessionID)?.status, .completed)
+        let verificationTask = try XCTUnwrap(context.textInsertionService.lastDeferredPasteVerification)
+
+        // A second dictation starts and is cancelled while the first paste is still verified.
+        for _ in 0..<300 where viewModel.state != .idle {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(viewModel.state, .idle)
+        viewModel.cancellationBehavior = .instant
+        _ = viewModel.apiStartRecording()
+        await viewModel.testingWaitForRecordingStart()
+        viewModel.handleCancelHotkey()
+        for _ in 0..<100 where viewModel.state != .idle {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(viewModel.state, .idle)
+
+        verificationTask.cancel()
+        let verification = await verificationTask.value
+        XCTAssertEqual(verification, .unverified(.focusedTextUnchanged))
+        await viewModel.testingWaitForDeferredInsertionFinish()
+
+        XCTAssertFalse(viewModel.actionFeedbackMessage?.hasPrefix(noTextFieldMessage) == true)
+        XCTAssertNotEqual(viewModel.actionFeedbackActionTitle, insertTitle)
+    }
+
     @MainActor
     func testDictationWithoutFocusedTextFieldOffersToInsertTranscript() async throws {
         let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
@@ -13886,6 +14434,98 @@ final class TypeWhisperIntegrationTests: XCTestCase {
         }
         XCTAssertEqual(viewModel.actionFeedbackMessage, insertedMessage)
         XCTAssertEqual(pastedTexts, ["transcribed", "transcribed and corrected"])
+    }
+
+    /// A correction made while a deferred paste verification still runs reaches the Insert offer
+    /// that verification shows once the paste turns out to have missed (#2181).
+    @MainActor
+    func testCorrectionDuringDeferredVerificationUpdatesTheInsertOffer() async throws {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        let keys = [UserDefaultsKeys.preserveClipboard, UserDefaultsKeys.liveFieldTranscriptEnabled]
+        let savedDefaults = keys.map { ($0, UserDefaults.standard.object(forKey: $0)) }
+        var dictationContext: DictationContext?
+        defer {
+            dictationContext = nil
+            for (key, value) in savedDefaults { Self.restoreUserDefault(value, forKey: key) }
+            TestSupport.remove(appSupportDirectory)
+        }
+        UserDefaults.standard.set(false, forKey: UserDefaultsKeys.preserveClipboard)
+        UserDefaults.standard.set(false, forKey: UserDefaultsKeys.liveFieldTranscriptEnabled)
+
+        let presenter = LastDictationCorrectionPresenterSpy()
+        dictationContext = Self.makeDictationContext(
+            appSupportDirectory: appSupportDirectory,
+            lastDictationCorrectionPresenter: presenter
+        )
+        let context = try XCTUnwrap(dictationContext)
+        let viewModel = context.dictationViewModel
+        viewModel.preserveClipboard = false
+        viewModel.soundFeedbackEnabled = false
+        viewModel.spokenFeedbackEnabled = false
+        let pasteboard = NSPasteboard.withUniqueName()
+        let element = AXUIElementCreateSystemWide()
+        let window = AXUIElementCreateApplication(1)
+        var pastedTexts: [String] = []
+        context.textInsertionService.pasteboardProvider = { pasteboard }
+        context.textInsertionService.captureActiveAppOverride = { ("Notes", "com.apple.Notes", nil) }
+        context.textInsertionService.accessibilityGrantedOverride = true
+        context.textInsertionService.selectedTextOverride = { nil }
+        // The verification polls the unchanged field until the test cancels it.
+        context.textInsertionService.pasteVerificationAttempts = .max
+        context.textInsertionService.pasteVerificationPollingDelay = .milliseconds(10)
+        context.textInsertionService.pendingPasteSettleWindow = .milliseconds(1)
+        context.textInsertionService.focusedTextElementOverride = { element }
+        context.textInsertionService.accessibilityRoleOverride = { _ in "AXWindow" }
+        context.textInsertionService.accessibilityParentOverride = { $0 == element ? window : nil }
+        context.textInsertionService.focusedTextStateOverride = { _ in
+            // The field stays unchanged until Insert pastes into it.
+            let value = pastedTexts.count > 1 ? "Draft" + (pastedTexts.last ?? "") : "Draft"
+            return (value: value, selectedText: nil, selectedRange: NSRange(location: value.count, length: 0))
+        }
+        context.textInsertionService.pasteSimulatorOverride = {
+            pastedTexts.append(pasteboard.string(forType: .string) ?? "")
+        }
+        context.audioRecordingService.hasMicrophonePermissionOverride = true
+        context.audioRecordingService.inputAvailabilityOverride = { _ in true }
+        context.audioRecordingService.startRecordingOverride = {}
+        context.audioRecordingService.stopRecordingOverride = { _ in
+            Array(repeating: 0.25, count: Int(AudioRecordingService.targetSampleRate))
+        }
+        let insertTitle = try TestSupport.localizedCatalogValueForCurrentLocale(for: "Insert")
+        let insertedMessage = try TestSupport.localizedCatalogValueForCurrentLocale(for: "Text inserted")
+
+        let sessionID = viewModel.apiStartRecording()
+        await viewModel.testingWaitForRecordingStart()
+        _ = viewModel.apiStopRecording()
+        for _ in 0..<200 {
+            if viewModel.apiDictationSession(id: sessionID)?.status == .completed, viewModel.state == .inserting {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        await viewModel.testingWaitForPostInsertionPersistence()
+        XCTAssertEqual(pastedTexts.count, 1)
+        XCTAssertNil(viewModel.actionFeedbackActionTitle)
+
+        viewModel.triggerCorrectLastDictation()
+        XCTAssertEqual(presenter.shownTargets.first?.id, sessionID)
+        presenter.confirm("transcribed and corrected")
+
+        let verificationTask = try XCTUnwrap(context.textInsertionService.lastDeferredPasteVerification)
+        verificationTask.cancel()
+        _ = await verificationTask.value
+        await viewModel.testingWaitForDeferredInsertionFinish()
+        XCTAssertEqual(viewModel.actionFeedbackActionTitle, insertTitle)
+
+        // Insert verifies its own paste, which lands, and ends with its result feedback.
+        context.textInsertionService.pasteVerificationAttempts = 10
+        viewModel.performActionFeedbackAction()
+        for _ in 0..<200 where viewModel.actionFeedbackMessage != insertedMessage {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(viewModel.actionFeedbackMessage, insertedMessage)
+        XCTAssertEqual(pastedTexts.count, 2)
+        XCTAssertTrue(pastedTexts.last?.hasSuffix("transcribed and corrected") == true, "\(pastedTexts)")
     }
 
     @MainActor
@@ -16994,7 +17634,9 @@ final class TypeWhisperIntegrationTests: XCTestCase {
         audioDeviceSelectionEngineValidator: AudioInputSelectionEngineValidating = AVAudioInputSelectionEngineValidator(),
         audioDeviceDefaultInputController: AudioInputDeviceDefaultControlling = CoreAudioInputDeviceDefaultController(),
         audioRecordingBluetoothInputRouteStabilizer: BluetoothInputRouteStabilizing = CoreAudioBluetoothInputRouteStabilizer(),
-        browserExtensionContext: BrowserExtensionContextStore = BrowserExtensionContextStore(frontmostBundleIdentifier: { nil })
+        browserExtensionContext: BrowserExtensionContextStore = BrowserExtensionContextStore(frontmostBundleIdentifier: { nil }),
+        maxAudioDuration: TimeInterval = APIHandlers.maxAudioDuration,
+        transcriptionLimiter: TextProcessingLimiter = TextProcessingLimiter(perClient: 4, overall: 8, perMinute: .max)
     ) -> APIContext {
         EventBus.shared = EventBus()
         PluginManager.shared = PluginManager(appSupportDirectory: appSupportDirectory)
@@ -17154,7 +17796,9 @@ final class TypeWhisperIntegrationTests: XCTestCase {
             audioRecorderViewModel: audioRecorderViewModel,
             audioDeviceService: audioDeviceService,
             settingsBackupService: settingsBackupService,
-            browserExtensionContext: browserExtensionContext
+            browserExtensionContext: browserExtensionContext,
+            maxAudioDuration: maxAudioDuration,
+            transcriptionLimiter: transcriptionLimiter
         )
         handlers.register(on: router)
 
@@ -27032,11 +27676,8 @@ extension TypeWhisperIntegrationTests {
             await controller.testingActivity(MeetingActivitySnapshot(capturedAt: now,
                 availability: .available, processes: []))
         }
-        if adHoc {
-            XCTAssertNil(countdown.presentation)
-            now = now.addingTimeInterval(90)
-            await controller.testingAdvanceTime()
-        }
+        // The call's microphone and audio stopped together, as on a hang-up, so an ad-hoc
+        // call shows the stop warning at once instead of after 90 seconds (#1777).
         if !showsIndicator {
             XCTAssertNil(countdown.presentation)
             XCTAssertEqual(notifications.autoStopAttempts, 0)

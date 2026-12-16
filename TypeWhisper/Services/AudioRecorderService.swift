@@ -627,6 +627,8 @@ final class AudioRecorderService: ObservableObject, @unchecked Sendable {
         /// When the microphone carried the user's own speech; empty unless
         /// microphone and system audio were both captured.
         var ownSpeech: [ClosedRange<TimeInterval>] = []
+        /// When the system audio carried the others' speech, with `ownSpeech`.
+        var othersSpeech: [ClosedRange<TimeInterval>] = []
         /// Frames of the mic file that repeated the audio of a frozen capture; the finished
         /// recording has silence there.
         var micSilencedFrameRanges: [Range<AVAudioFramePosition>] = []
@@ -1048,15 +1050,9 @@ final class AudioRecorderService: ObservableObject, @unchecked Sendable {
         let transcriptionSamples = includeTranscriptionSamples
             ? currentBuffer(micDuckingMode: stoppedMicDuckingMode)
             : []
-        let ownSpeech = includeTranscriptionSamples && stoppedMicEnabled && stoppedSystemAudioEnabled
-            ? transcriptionBufferLock.withLock { buffer in
-                SpeakerChannelAttribution.ownSpeechRanges(
-                    microphone: buffer.micSamples,
-                    system: buffer.systemSamples,
-                    sampleRate: Self.transcriptionSampleRate
-                )
-            }
-            : []
+        let channelTracks = includeTranscriptionSamples && stoppedMicEnabled && stoppedSystemAudioEnabled
+            ? transcriptionBufferLock.withLock { ($0.micSamples, $0.systemSamples) }
+            : nil
 
         micTempURL = nil
         systemTempURL = nil
@@ -1077,6 +1073,23 @@ final class AudioRecorderService: ObservableObject, @unchecked Sendable {
             self.systemLevel = 0
         }
 
+        // Classified after the reset above, on copies of the tracks: the
+        // classifier takes about a second for five minutes of audio, and
+        // runs longer recordings in parallel parts.
+        var channelSpeech = SpeakerChannelAttribution.ChannelSpeech(own: [], others: [])
+        if let (microphone, system) = channelTracks {
+            channelSpeech = SpeakerChannelAttribution.channelSpeech(
+                microphone: microphone,
+                system: system,
+                sampleRate: Self.transcriptionSampleRate,
+                microphoneSpeech: await SpeakerChannelAttribution.microphoneSpeech(
+                    in: microphone,
+                    system: system,
+                    sampleRate: Self.transcriptionSampleRate
+                )
+            )
+        }
+
         return StoppedRecording(
             finalOutputURL: stoppedFinalOutputURL,
             micTempURL: stoppedMicTempURL,
@@ -1086,7 +1099,8 @@ final class AudioRecorderService: ObservableObject, @unchecked Sendable {
             micDuckingMode: stoppedMicDuckingMode,
             transcriptionSamples: transcriptionSamples,
             usesFinalizationOverride: usesFinalizationOverride,
-            ownSpeech: ownSpeech,
+            ownSpeech: channelSpeech.own,
+            othersSpeech: channelSpeech.others,
             micSilencedFrameRanges: micSilencedFrameRanges
         )
     }

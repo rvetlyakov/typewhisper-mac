@@ -10,6 +10,13 @@ private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "typewhis
 /// Speech detection found no speech in the recording, so the engine was not asked.
 private struct RecordingHasNoSpeech: Error {}
 
+/// What became of one part of a Recorder transcription that runs in its own task.
+@MainActor
+private final class RecorderPartOutcome {
+    var result: TranscriptionResult?
+    var stoppedForDictation = false
+}
+
 private final class RecorderTranscriptionSourceProgressCapture: @unchecked Sendable {
     private let maximumProcessedDuration = OSAllocatedUnfairLock(initialState: TimeInterval.zero)
 
@@ -89,31 +96,42 @@ private func readRecorderTranscriptCompletions(
     }
     return try files.filter { $0.lastPathComponent.hasSuffix(".transcript-ready.json") }
         .compactMap { receiptURL -> RecorderTranscriptReadyPayload? in
-            let saved = try JSONDecoder().decode(
-                RecorderTranscriptReadyPayload.self, from: Data(contentsOf: receiptURL)
-            )
-            if let since, saved.completedAt < since { return nil }
-            // Derive current paths from the receipt rather than retaining obsolete absolute paths
-            // when a user moves the recordings folder together with its sidecars.
-            let audioURL = receiptURL.deletingPathExtension().deletingPathExtension().resolvingSymlinksInPath()
-            let txtURL = audioURL.deletingPathExtension().appendingPathExtension("txt")
-            guard try isRegularRecorderAutomationFile(audioURL), try isRegularRecorderAutomationFile(txtURL) else { return nil }
-            let markdownURL = audioURL.deletingPathExtension().appendingPathExtension("transcript.md")
-            let hasMarkdown = try saved.markdownFilePath != nil && isRegularRecorderAutomationFile(markdownURL)
-            return RecorderTranscriptReadyPayload(
-                recordingID: saved.recordingID,
-                completionID: saved.completionID,
-                completedAt: saved.completedAt,
-                text: saved.text,
-                audioFilePath: audioURL.path,
-                transcriptFilePath: txtURL.path,
-                markdownFilePath: hasMarkdown ? markdownURL.path : nil,
-                recordedAt: saved.recordedAt,
-                durationSeconds: saved.durationSeconds,
-                calendarEvent: saved.calendarEvent
-            )
+            try readRecorderTranscriptCompletion(receiptURL: receiptURL) { saved in
+                since.map { saved.completedAt < $0 } ?? false
+            }
         }
         .sorted(by: recorderCompletionPrecedes)
+}
+
+/// The completion a receipt holds, with the paths of the files beside it now. Nil when
+/// `skips` rejects it or the recording or its transcript is gone.
+private func readRecorderTranscriptCompletion(
+    receiptURL: URL,
+    skipping skips: (RecorderTranscriptReadyPayload) -> Bool = { _ in false }
+) throws -> RecorderTranscriptReadyPayload? {
+    let saved = try JSONDecoder().decode(
+        RecorderTranscriptReadyPayload.self, from: Data(contentsOf: receiptURL)
+    )
+    if skips(saved) { return nil }
+    // Derive current paths from the receipt rather than retaining obsolete absolute paths
+    // when a user moves the recordings folder together with its sidecars.
+    let audioURL = receiptURL.deletingPathExtension().deletingPathExtension().resolvingSymlinksInPath()
+    let txtURL = audioURL.deletingPathExtension().appendingPathExtension("txt")
+    guard try isRegularRecorderAutomationFile(audioURL), try isRegularRecorderAutomationFile(txtURL) else { return nil }
+    let markdownURL = audioURL.deletingPathExtension().appendingPathExtension("transcript.md")
+    let hasMarkdown = try saved.markdownFilePath != nil && isRegularRecorderAutomationFile(markdownURL)
+    return RecorderTranscriptReadyPayload(
+        recordingID: saved.recordingID,
+        completionID: saved.completionID,
+        completedAt: saved.completedAt,
+        text: saved.text,
+        audioFilePath: audioURL.path,
+        transcriptFilePath: txtURL.path,
+        markdownFilePath: hasMarkdown ? markdownURL.path : nil,
+        recordedAt: saved.recordedAt,
+        durationSeconds: saved.durationSeconds,
+        calendarEvent: saved.calendarEvent
+    )
 }
 
 private func recorderCompletionPrecedes(_ lhs: RecorderTranscriptReadyPayload, _ rhs: RecorderTranscriptReadyPayload) -> Bool {
@@ -228,6 +246,8 @@ final class AudioRecorderViewModel: ObservableObject {
         let calendarEvent: CalendarMeetingTranscriptMetadata?
         /// When the microphone carried the user's own speech, for speaker detection.
         var ownSpeech: [ClosedRange<TimeInterval>] = []
+        /// When the system audio carried the others' speech, with `ownSpeech`.
+        var othersSpeech: [ClosedRange<TimeInterval>] = []
         /// The live preview when the recording stopped.
         var livePreviewText = ""
         /// Whether a speaker record follows, decided when the request is made.
@@ -329,6 +349,9 @@ final class AudioRecorderViewModel: ObservableObject {
         let id = UUID()
         let url: URL
         let date: Date
+        /// When the recording began. The Recorder writes its file once the
+        /// recording stops, so `date`, the file's creation, can be its end.
+        let startedAt: Date
         let duration: TimeInterval
         let fileSize: Int64
         let transcript: String?
@@ -343,10 +366,12 @@ final class AudioRecorderViewModel: ObservableObject {
             fileSize: Int64,
             transcript: String?,
             transcriptionFailure: RecordingTranscriptionFailure?,
-            calendarEvent: CalendarMeetingTranscriptMetadata? = nil
+            calendarEvent: CalendarMeetingTranscriptMetadata? = nil,
+            startedAt: Date? = nil
         ) {
             self.url = url
             self.date = date
+            self.startedAt = startedAt ?? date
             self.duration = duration
             self.fileSize = fileSize
             self.transcript = transcript
@@ -1219,6 +1244,7 @@ final class AudioRecorderViewModel: ObservableObject {
                         liveSessionFailed: liveSessionFailed || !keepsLiveSession,
                         calendarEvent: calendarEvent,
                         ownSpeech: stoppedRecording.ownSpeech,
+                        othersSpeech: stoppedRecording.othersSpeech,
                         livePreviewText: partialText,
                         detectsSpeakers: detectsSpeakers,
                         capturedSampleCount: stoppedRecording.transcriptionSamples.count,
@@ -1559,6 +1585,8 @@ final class AudioRecorderViewModel: ObservableObject {
         guard canTranscribeRecording(item) else { return }
 
         let url = item.url
+        // The meeting saved beside the recording: the row may be from before it changed.
+        let calendarEvent = loadTranscriptDocument(for: url.resolvingSymlinksInPath())?.calendarEvent
         retranscribingRecordingURL = url
         errorMessage = nil
 
@@ -1566,6 +1594,7 @@ final class AudioRecorderViewModel: ObservableObject {
             guard let self else { return }
             defer {
                 self.retranscribingRecordingURL = nil
+                self.resumeDeferredSpeakerFileRefreshes()
                 self.loadRecordings()
             }
 
@@ -1595,8 +1624,8 @@ final class AudioRecorderViewModel: ObservableObject {
                 dictionaryTermHints: self.dictionaryService.getTermHints(providerId: providerId),
                 liveSessionResult: nil,
                 liveSessionFailed: false,
-                calendarEvent: item.calendarEvent,
-                detectsSpeakers: self.wantsSpeakerRecord(calendarEvent: item.calendarEvent),
+                calendarEvent: calendarEvent,
+                detectsSpeakers: self.wantsSpeakerRecord(calendarEvent: calendarEvent),
                 recordingID: self.unsavedRecordingIDs[url.resolvingSymlinksInPath().path]
             )
 
@@ -1687,6 +1716,9 @@ final class AudioRecorderViewModel: ObservableObject {
                 let date = (attrs[.creationDate] as? Date) ?? Date.distantPast
                 let size = (attrs[.size] as? Int64) ?? 0
                 let duration = audioDuration(for: url)
+                // The last write, at the stop, less the length is when the recording began.
+                let startedAt = (attrs[.modificationDate] as? Date)
+                    .map { min(date, $0.addingTimeInterval(-duration)) } ?? date
                 let transcriptURL = url.deletingPathExtension().appendingPathExtension("txt")
                 let transcriptDocumentURL = url
                     .deletingPathExtension()
@@ -1710,7 +1742,8 @@ final class AudioRecorderViewModel: ObservableObject {
                     fileSize: size,
                     transcript: transcript,
                     transcriptionFailure: persistedFailure ?? transientFailures[failureKey],
-                    calendarEvent: transcriptDocument?.calendarEvent
+                    calendarEvent: transcriptDocument?.calendarEvent,
+                    startedAt: startedAt
                 )
             }
             .sorted { $0.date > $1.date }
@@ -1784,6 +1817,8 @@ final class AudioRecorderViewModel: ObservableObject {
                 task: task,
                 cloudModelOverride: engine.modelId,
                 allowLiveTranscription: true,
+                // Yields to a dictation on the engine; a dictation's own preview must not.
+                holdsModelOverride: true,
                 stateCheck: { [weak self] in self?.state == .recording }
             )
         }
@@ -1946,6 +1981,7 @@ final class AudioRecorderViewModel: ObservableObject {
         }
         if pendingTranscriptions != pending {
             pendingTranscriptions = pending
+            resumeDeferredSpeakerFileRefreshes()
         }
         let transcribing = isLivePreviewStreaming || !finalTranscriptionJobs.isEmpty
         if isTranscribing != transcribing {
@@ -2112,6 +2148,7 @@ final class AudioRecorderViewModel: ObservableObject {
             source: .recorder,
             modelUsed: request.modelOverrideId,
             ownSpeech: request.ownSpeech,
+            othersSpeech: request.othersSpeech,
             recorderRecordingID: recordingID
         ))
     }
@@ -2309,21 +2346,75 @@ final class AudioRecorderViewModel: ObservableObject {
             )
         }
 
+        // The Recorder's own model stays selected for all parts instead of being switched to and
+        // back for each one.
+        let hold = modelManager.beginEngineModelHold(
+            engineOverrideId: request.providerId,
+            cloudModelOverride: request.modelOverrideId
+        )
+        defer { modelManager.switchBackEngineModel(of: hold) }
         var parts: [(start: TimeInterval, result: TranscriptionResult)] = []
         for range in ranges {
-            if modelManager.dictationUsesEngine(providerId) {
-                logger.info("Recorder transcription waits for a dictation on providerId=\(providerId, privacy: .public)")
-                try await modelManager.waitWhileDictationUsesEngine(providerId)
-            }
             let partSamples = ranges.count == 1 ? samples : Array(samples[range])
-            let result = try await transcribeFinalRecording(request, samples: partSamples, task: task)
-            parts.append((Double(range.lowerBound) / sampleRate, result))
+            while true {
+                if modelManager.dictationUsesEngine(providerId) {
+                    logger.info("Recorder transcription waits for a dictation on providerId=\(providerId, privacy: .public)")
+                    // The dictation's model loads while the dictation records.
+                    modelManager.switchBackEngineModel(of: hold)
+                    try await modelManager.waitWhileDictationUsesEngine(providerId)
+                }
+                if let result = try await transcribeRecorderPart(request, samples: partSamples, task: task, hold: hold) {
+                    parts.append((Double(range.lowerBound) / sampleRate, result))
+                    break
+                }
+                logger.info(
+                    "Recorder part stopped for a dictation on providerId=\(providerId, privacy: .public); it runs again after the dictation"
+                )
+            }
         }
         // The ranges are never empty; a single part is the whole recording's result.
         guard parts.count > 1, let result = RecorderTranscriptionParts.joined(parts) else {
             return parts[0].result
         }
         return result
+    }
+
+    /// Transcribes one part of the recording. A dictation that starts on the engine while the
+    /// part runs on the Recorder's own model stops the part, so the dictation's model loads while
+    /// the dictation records instead of after the part; nil asks for the part again.
+    private func transcribeRecorderPart(
+        _ request: FinalTranscriptionRequest,
+        samples: [Float],
+        task: TranscriptionTask,
+        hold: EngineModelHold?
+    ) async throws -> TranscriptionResult? {
+        guard let hold else {
+            return try await transcribeFinalRecording(request, samples: samples, task: task)
+        }
+        let outcome = RecorderPartOutcome()
+        let part = Task { @MainActor in
+            outcome.result = try await EngineModelHold.$current.withValue(hold) {
+                try await self.transcribeFinalRecording(request, samples: samples, task: task)
+            }
+        }
+        let watcher = Task { @MainActor [modelManager] in
+            try await modelManager.waitUntilDictationNeedsEngine(of: hold)
+            outcome.stoppedForDictation = true
+            part.cancel()
+        }
+        defer { watcher.cancel() }
+        do {
+            try await withTaskCancellationHandler {
+                try await part.value
+            } onCancel: {
+                part.cancel()
+            }
+        } catch {
+            // A part stopped for a dictation runs again; one stopped with the Recorder ends it.
+            guard outcome.stoppedForDictation, !Task.isCancelled else { throw error }
+            return nil
+        }
+        return outcome.result
     }
 
     /// `nil` sends the whole recording: it is speech throughout, or detection failed.
@@ -2727,16 +2818,25 @@ final class AudioRecorderViewModel: ObservableObject {
         ]
     }
 
-    private func writeRecordingFilesTransactionally(_ writes: [RecordingFileWrite]) throws {
+    /// Writes all files or none. `removals` go with them: a file that cannot be
+    /// removed leaves every file as it was.
+    private func writeRecordingFilesTransactionally(_ writes: [RecordingFileWrite], removing removals: [URL] = []) throws {
         let fileManager = FileManager.default
         var stagedWrites: [(write: RecordingFileWrite, stagedURL: URL)] = []
         var commits: [RecordingFileCommit] = []
+        var removed: [(url: URL, backupURL: URL)] = []
 
         do {
             for write in writes {
                 let stagedURL = temporarySiblingURL(for: write.url, suffix: "staged")
                 try write.data.write(to: stagedURL, options: .atomic)
                 stagedWrites.append((write, stagedURL))
+            }
+
+            for url in removals where fileManager.fileExists(atPath: url.path) {
+                let backupURL = temporarySiblingURL(for: url, suffix: "backup")
+                try fileManager.moveItem(at: url, to: backupURL)
+                removed.append((url, backupURL))
             }
 
             for stagedWrite in stagedWrites {
@@ -2769,22 +2869,23 @@ final class AudioRecorderViewModel: ObservableObject {
                     try? fileManager.moveItem(at: backupURL, to: commit.write.url)
                 }
             }
+            for removal in removed.reversed() {
+                try? fileManager.moveItem(at: removal.backupURL, to: removal.url)
+            }
             for stagedWrite in stagedWrites where fileManager.fileExists(atPath: stagedWrite.stagedURL.path) {
                 try? fileManager.removeItem(at: stagedWrite.stagedURL)
             }
             throw error
         }
 
-        for commit in commits {
-            if let backupURL = commit.backupURL,
-               fileManager.fileExists(atPath: backupURL.path) {
-                do {
-                    try fileManager.removeItem(at: backupURL)
-                } catch {
-                    logger.error(
-                        "Failed to remove transcript backup: \(error.localizedDescription, privacy: .public)"
-                    )
-                }
+        for backupURL in commits.compactMap(\.backupURL) + removed.map(\.backupURL)
+        where fileManager.fileExists(atPath: backupURL.path) {
+            do {
+                try fileManager.removeItem(at: backupURL)
+            } catch {
+                logger.error(
+                    "Failed to remove transcript backup: \(error.localizedDescription, privacy: .public)"
+                )
             }
         }
     }
@@ -2812,16 +2913,258 @@ final class AudioRecorderViewModel: ObservableObject {
     }
 
     /// Emits a saved completion. With a speaker record it waits for the record's
-    /// speakers, without holding up the next recording's transcription.
+    /// speakers, without holding up the next recording's transcription, and writes
+    /// them into the transcript files first.
     private func announce(_ payload: RecorderTranscriptReadyPayload?, waitingForSpeakers: Bool) {
         guard let payload else { return }
         guard waitingForSpeakers, let addingRecorderSpeakers else {
             EventBus.shared.emit(.recorderTranscriptReady(payload))
             return
         }
+        recordingsAwaitingSpeakers[payload.recordingID, default: 0] += 1
         Task { @MainActor in
-            EventBus.shared.emit(.recorderTranscriptReady(await addingRecorderSpeakers(payload, true)))
+            let withSpeakers = await addingRecorderSpeakers(payload, true)
+            recordingsAwaitingSpeakers[payload.recordingID, default: 1] -= 1
+            if recordingsAwaitingSpeakers[payload.recordingID] == 0 {
+                recordingsAwaitingSpeakers[payload.recordingID] = nil
+            }
+            defer { resumeDeferredSpeakerFileRefreshes() }
+            // A newer transcript saved meanwhile has files of its own.
+            guard let saved = savedCompletion(forAudio: URL(fileURLWithPath: withSpeakers.audioFilePath)),
+                  saved.completionID == withSpeakers.completionID else {
+                EventBus.shared.emit(.recorderTranscriptReady(withSpeakers))
+                return
+            }
+            // The meeting may have been changed meanwhile; the receipt has the current one.
+            let announced = withSpeakers.withMeeting(of: saved)
+            if writeSpeakerTranscriptFiles(announced) == .written {
+                loadRecordings()
+            }
+            EventBus.shared.emit(.recorderTranscriptReady(announced))
         }
+    }
+
+    // MARK: - Speakers in the transcript files
+
+    /// Recordings whose completion waits for speaker detection, with how many wait;
+    /// `announce` writes their speakers into the files before the completion goes out.
+    private var recordingsAwaitingSpeakers: [UUID: Int] = [:]
+    /// Recordings whose files get their speakers again, with the file name of each and
+    /// whether the change is announced also when no file changed.
+    private var speakerFileRefreshes: [(recordingID: UUID, title: String?, announces: Bool)] = []
+    private var speakerFileRefreshTask: Task<Void, Never>?
+    /// Refreshes that came while their recording was being transcribed or waited
+    /// for its speakers. They run once that is over, also after a transcription
+    /// that failed and wrote no files.
+    private var deferredSpeakerFileRefreshes: [(recordingID: UUID, title: String?, announces: Bool)] = []
+
+    /// Writes the transcript files beside a recording again with the speakers History
+    /// holds for it, after they were detected again, named, merged or confirmed, and
+    /// sends `recorderTranscriptUpdated` when a file changed. `title` is the
+    /// recording's file name without its extension, which finds it sooner.
+    func refreshSpeakerTranscriptFiles(ofRecordingID recordingID: UUID, title: String?) {
+        queueSpeakerFileRefresh(ofRecordingID: recordingID, title: title, announces: false)
+    }
+
+    /// `announces` sends `recorderTranscriptUpdated` also when no file changed, for a
+    /// change the files do not show, such as a meeting that is set in the receipt.
+    private func queueSpeakerFileRefresh(ofRecordingID recordingID: UUID, title: String?, announces: Bool) {
+        if let index = speakerFileRefreshes.firstIndex(where: { $0.recordingID == recordingID }) {
+            speakerFileRefreshes[index].announces = speakerFileRefreshes[index].announces || announces
+        } else {
+            speakerFileRefreshes.append((recordingID, title, announces))
+        }
+        guard speakerFileRefreshTask == nil else { return }
+        speakerFileRefreshTask = Task { [weak self] in
+            while let self, !self.speakerFileRefreshes.isEmpty {
+                let next = self.speakerFileRefreshes.removeFirst()
+                await self.refreshSpeakerFiles(ofRecordingID: next.recordingID, title: next.title, announces: next.announces)
+            }
+            self?.speakerFileRefreshTask = nil
+        }
+    }
+
+    // MARK: - Meeting of a recording
+
+    /// Whether the recording's meeting can change now: not while it is recorded or
+    /// its transcript is being made, which writes the meeting's files itself.
+    func canChangeMeeting(of item: RecordingItem) -> Bool {
+        let path = item.url.resolvingSymlinksInPath().path
+        let isRecorded = state != .idle && currentOutputURL?.resolvingSymlinksInPath().path == path
+        return !isRecorded && !isTranscribing(audioURL: item.url)
+    }
+
+    /// Links the recording to a calendar event, or removes the link with nil, as if
+    /// it had been recorded for that event: `<recording>.transcript.json` and
+    /// `<recording>.transcript.md` hold the event, and the receipt names it in
+    /// `calendar_event`. A transcribed recording sends `recorderTranscriptUpdated`, with
+    /// its speakers written into the new Markdown first. The audio file keeps its name.
+    @discardableResult
+    func setMeeting(_ meeting: CalendarMeetingTranscriptMetadata?, for item: RecordingItem) -> Bool {
+        guard canChangeMeeting(of: item) else { return false }
+        let audioURL = item.url.resolvingSymlinksInPath()
+        let saved = savedCompletion(forAudio: audioURL)
+        defer { recorderTranscriptGeneration &+= 1 }
+        do {
+            var writes: [RecordingFileWrite] = []
+            if let meeting {
+                // A recording from before completion receipts only has its `.txt`.
+                writes += try transcriptDocumentWrites(
+                    text: saved?.text ?? loadTranscriptDocument(for: audioURL)?.text ?? loadTranscript(for: audioURL),
+                    calendarEvent: meeting,
+                    for: audioURL
+                )
+            }
+            if let saved {
+                let receipt = RecorderTranscriptReadyPayload(
+                    recordingID: saved.recordingID,
+                    completionID: saved.completionID,
+                    completedAt: saved.completedAt,
+                    text: saved.text,
+                    audioFilePath: saved.audioFilePath,
+                    transcriptFilePath: saved.transcriptFilePath,
+                    markdownFilePath: meeting == nil ? nil : transcriptMarkdownURL(for: audioURL).path,
+                    recordedAt: saved.recordedAt,
+                    durationSeconds: saved.durationSeconds,
+                    calendarEvent: meeting?.recorderCalendarEvent,
+                    speakerState: saved.speakerState,
+                    speakers: saved.speakers,
+                    speakerSegments: saved.speakerSegments
+                )
+                writes.append(RecordingFileWrite(url: transcriptReadyURL(for: audioURL), data: try JSONEncoder().encode(receipt)))
+            }
+            // Without a meeting its files go, together with the new receipt.
+            let removals = meeting == nil ? [transcriptDocumentURL(for: audioURL), transcriptMarkdownURL(for: audioURL)] : []
+            try writeRecordingFilesTransactionally(writes, removing: removals)
+        } catch {
+            logger.error("Failed to change the meeting of a recording: \(error.localizedDescription, privacy: .public)")
+            errorMessage = error.localizedDescription
+            loadRecordings()
+            return false
+        }
+        loadRecordings()
+        if let saved {
+            queueSpeakerFileRefresh(
+                ofRecordingID: saved.recordingID,
+                title: audioURL.deletingPathExtension().lastPathComponent,
+                announces: true
+            )
+        }
+        return true
+    }
+
+    #if DEBUG
+    /// Waits until the files of every changed recording are written again, for tests.
+    func waitForSpeakerTranscriptFiles() async {
+        while let task = speakerFileRefreshTask { await task.value }
+    }
+    #endif
+
+    private func refreshSpeakerFiles(ofRecordingID recordingID: UUID, title: String?, announces: Bool) async {
+        // A transcript that is being made, or a completion that waits for its
+        // speakers, writes the files and announces itself. If it fails, the
+        // refresh runs afterwards.
+        func isBusy(_ audioURL: URL?) -> Bool {
+            guard recordingsAwaitingSpeakers[recordingID] != nil || audioURL.map({ isTranscribing(audioURL: $0) }) == true else {
+                return false
+            }
+            if let index = deferredSpeakerFileRefreshes.firstIndex(where: { $0.recordingID == recordingID }) {
+                deferredSpeakerFileRefreshes[index].announces = deferredSpeakerFileRefreshes[index].announces || announces
+            } else {
+                deferredSpeakerFileRefreshes.append((recordingID, title, announces))
+            }
+            return true
+        }
+        guard !isBusy(nil) else { return }
+        let directories = recorderService.recordingsDirectories
+        let audioURL = await Task.detached(priority: .utility) {
+            AudioRecorderViewModel.audioURL(ofRecordingID: recordingID, title: title, in: directories)
+        }.value
+        guard let audioURL, !isBusy(audioURL),
+              let saved = savedCompletion(forAudio: audioURL), saved.recordingID == recordingID else { return }
+        let payload = await addingRecorderSpeakers?(saved, false) ?? saved
+        guard !isBusy(audioURL),
+              let current = savedCompletion(forAudio: audioURL), current.completionID == saved.completionID,
+              current.calendarEvent == saved.calendarEvent else { return }
+        let written = writeSpeakerTranscriptFiles(payload)
+        if written == .written { loadRecordings() }
+        // A file that could not be written shows its error. A changed meeting is saved
+        // all the same and goes out: receivers take the speakers from the event.
+        guard written == .written || announces else { return }
+        // Each change is a delivery of its own, so a receiver can keep the newest.
+        EventBus.shared.emit(.recorderTranscriptUpdated(RecorderTranscriptReadyPayload(
+            recordingID: payload.recordingID,
+            text: payload.text,
+            audioFilePath: payload.audioFilePath,
+            transcriptFilePath: payload.transcriptFilePath,
+            markdownFilePath: payload.markdownFilePath,
+            recordedAt: payload.recordedAt,
+            durationSeconds: payload.durationSeconds,
+            calendarEvent: payload.calendarEvent,
+            speakerState: payload.speakerState,
+            speakers: payload.speakers,
+            speakerSegments: payload.speakerSegments
+        )))
+    }
+
+    private func resumeDeferredSpeakerFileRefreshes() {
+        guard !deferredSpeakerFileRefreshes.isEmpty else { return }
+        let deferred = deferredSpeakerFileRefreshes
+        deferredSpeakerFileRefreshes.removeAll()
+        for refresh in deferred {
+            queueSpeakerFileRefresh(ofRecordingID: refresh.recordingID, title: refresh.title, announces: refresh.announces)
+        }
+    }
+
+    private func isTranscribing(audioURL: URL) -> Bool {
+        let path = audioURL.resolvingSymlinksInPath().path
+        return retranscribingRecordingURL?.resolvingSymlinksInPath().path == path
+            || pendingTranscriptions.contains { $0.url.path == path }
+    }
+
+    /// The completion saved beside the recording, or nil when it has none.
+    private func savedCompletion(forAudio audioURL: URL) -> RecorderTranscriptReadyPayload? {
+        try? readRecorderTranscriptCompletion(receiptURL: transcriptReadyURL(for: audioURL.resolvingSymlinksInPath()))
+    }
+
+    private enum SpeakerFileWrite {
+        case unchanged, written, failed
+    }
+
+    /// Writes `<recording>.txt` and, for a calendar recording, `<recording>.transcript.md`
+    /// with the speakers of `payload`, a paragraph per turn. The receipt and
+    /// `<recording>.transcript.json` keep the engine's text. A failed write leaves the
+    /// files as they were and shows its error.
+    private func writeSpeakerTranscriptFiles(_ payload: RecorderTranscriptReadyPayload) -> SpeakerFileWrite {
+        guard let speakerText = RecorderSpeakerTranscriptText(payload) else { return .unchanged }
+        let audioURL = URL(fileURLWithPath: payload.audioFilePath)
+        var writes = [RecordingFileWrite(url: transcriptURL(for: audioURL), data: Data(speakerText.plainText.utf8))]
+        if let document = loadTranscriptDocument(for: audioURL) {
+            let markdown = RecordingTranscriptMarkdownRenderer.render(RecordingTranscriptDocument(
+                schemaVersion: document.schemaVersion,
+                text: speakerText.markdown,
+                calendarEvent: document.calendarEvent
+            ))
+            writes.append(RecordingFileWrite(url: transcriptMarkdownURL(for: audioURL), data: Data(markdown.utf8)))
+        }
+        let changed = writes.filter { (try? Data(contentsOf: $0.url)) != $0.data }
+        guard !changed.isEmpty else { return .unchanged }
+        defer { recorderTranscriptGeneration &+= 1 }
+        do {
+            try writeRecordingFilesTransactionally(changed)
+            return .written
+        } catch {
+            logger.error("Failed to write the speakers into the transcript files: \(error.localizedDescription, privacy: .public)")
+            errorMessage = error.localizedDescription
+            return .failed
+        }
+    }
+
+    private func loadTranscriptDocument(for audioURL: URL) -> RecordingTranscriptDocument? {
+        guard let data = try? Data(contentsOf: transcriptDocumentURL(for: audioURL)) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(RecordingTranscriptDocument.self, from: data)
     }
 
     /// Saves the transcript without emitting its completion, which is returned.
@@ -3006,6 +3349,28 @@ extension AudioRecorderViewModel {
     }
 }
 #endif
+
+private extension RecorderTranscriptReadyPayload {
+    /// This completion with the meeting `receipt` names, and the Markdown that comes with it.
+    func withMeeting(of receipt: RecorderTranscriptReadyPayload) -> RecorderTranscriptReadyPayload {
+        guard receipt.calendarEvent != calendarEvent || receipt.markdownFilePath != markdownFilePath else { return self }
+        return RecorderTranscriptReadyPayload(
+            recordingID: recordingID,
+            completionID: completionID,
+            completedAt: completedAt,
+            text: text,
+            audioFilePath: audioFilePath,
+            transcriptFilePath: transcriptFilePath,
+            markdownFilePath: receipt.markdownFilePath,
+            recordedAt: recordedAt,
+            durationSeconds: durationSeconds,
+            calendarEvent: receipt.calendarEvent,
+            speakerState: speakerState,
+            speakers: speakers,
+            speakerSegments: speakerSegments
+        )
+    }
+}
 
 private extension CalendarMeetingTranscriptMetadata {
     var recorderCalendarEvent: RecorderCalendarEvent {

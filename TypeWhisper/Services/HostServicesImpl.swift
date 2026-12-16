@@ -504,7 +504,7 @@ extension TypeWhisperEvent {
         case .transcriptionFailed(let payload):
             .transcriptionFailed(TranscriptionFailedPayload(timestamp: payload.timestamp, error: payload.error))
         case .transcriptionCompleted, .textInserted, .textCorrectionCommitted, .actionCompleted,
-             .partialTranscriptionUpdate, .recorderTranscriptReady:
+             .partialTranscriptionUpdate, .recorderTranscriptReady, .recorderTranscriptUpdated:
             nil
         }
     }
