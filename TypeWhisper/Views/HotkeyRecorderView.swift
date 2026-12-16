@@ -446,6 +446,11 @@ struct HotkeyRecorderView: View {
 
             let relevantMask: NSEvent.ModifierFlags = [.command, .option, .control, .shift, .function]
 #if APPSTORE
+            // The sandbox cannot suppress Apple Dictation with a listen-only tap.
+            if event.keyCode == UnifiedHotkey.microphoneKeyCode {
+                cancelRecording()
+                return false
+            }
             // macOS sets the Fn flag on every F-key event. The App Store edition
             // registers these keys as Carbon hotkeys, which ignore it, so record
             // F13 as "F13" rather than "Fn F13".

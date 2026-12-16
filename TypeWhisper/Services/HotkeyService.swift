@@ -20,6 +20,17 @@ struct UnifiedHotkey: Equatable, Hashable, Sendable, Codable {
     /// 0x00 is the "A" key, so we use 0xFFFF which is not a real keyCode.
     static let modifierComboKeyCode: UInt16 = 0xFFFF
 
+    /// macOS sends the dictation action as a virtual key, not F5 (0x60).
+    /// The Globe key can send this same action when set to start Dictation.
+    static let microphoneKeyCode: UInt16 = 0xB0
+    static let microphoneKey = UnifiedHotkey(keyCode: microphoneKeyCode, modifierFlags: 0, isFn: false)
+
+    /// A media-row press can carry a synthetic Fn flag. Normalize it for both
+    /// the shortcut recorder and shortcuts saved before the preset existed.
+    private static func normalizedFlags(_ flags: UInt, for keyCode: UInt16) -> UInt {
+        keyCode == microphoneKeyCode ? flags & ~NSEvent.ModifierFlags.function.rawValue : flags
+    }
+
     enum Kind {
         case fn
         case modifierOnly
@@ -46,7 +57,7 @@ struct UnifiedHotkey: Equatable, Hashable, Sendable, Codable {
         modifierKeyCodes: Set<UInt16> = []
     ) {
         self.keyCode = keyCode
-        self.modifierFlags = modifierFlags
+        self.modifierFlags = Self.normalizedFlags(modifierFlags, for: keyCode)
         self.isFn = isFn
         self.isDoubleTap = isDoubleTap
         self.modifierKeyCodes = modifierKeyCodes
@@ -66,7 +77,7 @@ struct UnifiedHotkey: Equatable, Hashable, Sendable, Codable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         keyCode = try container.decode(UInt16.self, forKey: .keyCode)
-        modifierFlags = try container.decode(UInt.self, forKey: .modifierFlags)
+        modifierFlags = Self.normalizedFlags(try container.decode(UInt.self, forKey: .modifierFlags), for: keyCode)
         isFn = try container.decode(Bool.self, forKey: .isFn)
         isDoubleTap = try container.decodeIfPresent(Bool.self, forKey: .isDoubleTap) ?? false
         modifierKeyCodes = try container.decodeIfPresent(Set<UInt16>.self, forKey: .modifierKeyCodes) ?? []
@@ -1038,6 +1049,54 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
     func hotkeys(for slotType: HotkeySlotType) -> [UnifiedHotkey] {
         slots[slotType]?.compactMap(\.hotkey) ?? []
     }
+
+#if !APPSTORE
+    // A preset for the ordinary dictation slots, not a second set of shortcuts.
+    var microphoneKeySlot: HotkeySlotType? {
+        HotkeySlotType.allCases.first { $0.startsDictation && hotkeys(for: $0).contains(.microphoneKey) }
+    }
+
+    enum MicrophoneKeyConflict: Equatable {
+        case assigned
+        case fn
+    }
+
+    var microphoneKeyConflict: MicrophoneKeyConflict? {
+        let shortcuts = slots.values.flatMap { $0.compactMap(\.hotkey) }
+        let workflows = workflowSlots.values.flatMap { $0.map(\.hotkey) }
+        if workflows.contains(where: { $0.conflicts(with: .microphoneKey) })
+            || HotkeySlotType.allCases.contains(where: { slot in
+                hotkeys(for: slot).contains { $0.conflicts(with: .microphoneKey) && (!slot.startsDictation || $0 != .microphoneKey) }
+            }) {
+            return .assigned
+        }
+        // A standalone Fn press can start a recording before the F5 event arrives.
+        if (shortcuts + workflows).contains(where: { $0.isFn }) { return .fn }
+        return nil
+    }
+
+    @discardableResult
+    func setMicrophoneKeySlot(_ target: HotkeySlotType?) -> Bool {
+        let previous = microphoneKeySlot
+        guard previous != target, !isActive, !isDictationStartPending else { return false }
+        if let target {
+            guard target.startsDictation, microphoneKeyConflict == nil else { return false }
+        }
+        // Preserve other bindings and their held-key state. This key is tap-only:
+        // neither the event mask nor the Carbon registrations need to change.
+        if let previous {
+            guard slots[previous]?.contains(where: { $0.hotkey == .microphoneKey && $0.keyWasDown }) != true else { return false }
+            slots[previous]?.removeAll { $0.hotkey == .microphoneKey }
+            persistHotkeys(hotkeys(for: previous), for: previous)
+        }
+        if let target {
+            slots[target, default: []].append(SlotState(hotkey: .microphoneKey))
+            persistHotkeys(hotkeys(for: target), for: target)
+        }
+        loadModuleActionHotkeys()
+        return true
+    }
+#endif
 
     /// Re-reads every slot after the hotkey defaults were written elsewhere,
     /// e.g. by a settings import, so the new bindings work without a relaunch.
@@ -2244,6 +2303,11 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
 
     @discardableResult
     private func handleEvent(_ event: NSEvent, source: HotkeyEventSource, canSuppressSubmit: Bool = true) -> Bool {
+        // A listen-only monitor cannot prevent Apple Dictation from starting too.
+        // Still accept the release of a press we already own if the tap is lost.
+        if event.type == .keyDown, event.keyCode == UnifiedHotkey.microphoneKeyCode {
+            guard source == .eventTap, canSuppressExternalKeyEvents else { return false }
+        }
         // TypeWhisper's own Cmd+V / Cmd+C is posted while the triggering shortcut can still be
         // held. It must reach the target app and must not count as that shortcut's repeat or release.
         if event.type == .keyDown || event.type == .keyUp, event.modifierFlags.contains(.command),
@@ -2649,7 +2713,12 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
             // Capture the press time before the event-tap main-queue hop so start latency includes it.
             let requestTimestamp = Self.requestTimestamp()
             performHotkeyAction(source: source) { [weak self] in
-                self?.handleKeyDown(slotType: slotType, hotkey: hotkey, requestTimestamp: requestTimestamp)
+                guard let self else { return }
+                if hotkey.keyCode == UnifiedHotkey.microphoneKeyCode {
+                    guard !(slotType.startsDictation && self.dictationHotkeysPaused),
+                          self.hotkeys(for: slotType).contains(hotkey) else { return }
+                }
+                self.handleKeyDown(slotType: slotType, hotkey: hotkey, requestTimestamp: requestTimestamp)
             }
         } else if keyUp, shouldDispatch(
             target: .slot(slotType),
@@ -2657,7 +2726,7 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
             hotkey: hotkey,
             source: source
         ) {
-            performHotkeyAction(source: source) { [weak self] in
+            performHotkeyAction(source: source, releasedHotkey: hotkey) { [weak self] in
                 self?.handleKeyUp(slotType: slotType, hotkey: hotkey)
             }
         }
@@ -2688,7 +2757,7 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
             hotkey: hotkey,
             source: source
         ) {
-            performHotkeyAction(source: source) { [weak self] in
+            performHotkeyAction(source: source, releasedHotkey: hotkey) { [weak self] in
                 self?.handleProfileKeyUp(profileId: profileId)
             }
         }
@@ -2731,7 +2800,7 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
             hotkey: hotkey,
             source: source
         ) {
-            performHotkeyAction(source: source) { [weak self] in
+            performHotkeyAction(source: source, releasedHotkey: hotkey) { [weak self] in
                 self?.handleWorkflowKeyUp(workflowId: workflowId, hotkey: hotkey, behavior: behavior)
             }
         }
@@ -2739,12 +2808,14 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
 
     private func performHotkeyAction(
         source: HotkeyEventSource,
+        releasedHotkey: UnifiedHotkey? = nil,
         _ action: @escaping @Sendable () -> Void
     ) {
-        switch source {
-        case .eventTap:
+        // The microphone press always came through the tap. Its fallback
+        // release must queue behind that start, not overtake it on the main thread.
+        if source == .eventTap || releasedHotkey?.keyCode == UnifiedHotkey.microphoneKeyCode {
             DispatchQueue.main.async(execute: action)
-        case .monitor, .carbon:
+        } else {
             action()
         }
     }
@@ -2805,6 +2876,10 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
         hotkey: UnifiedHotkey,
         source: HotkeyEventSource
     ) -> Bool {
+        // No Carbon or monitor presses to deduplicate. The press latch handles
+        // repeats and releases; a second distinct press may be a quick stop.
+        if hotkey.keyCode == UnifiedHotkey.microphoneKeyCode { return true }
+
         let now = Date()
         recentEventTapDispatches = recentEventTapDispatches.filter {
             now.timeIntervalSince($0.value) < Self.monitorDedupWindow
@@ -2900,6 +2975,7 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
     }
 
     private nonisolated static func supportsCarbonHotkey(_ hotkey: UnifiedHotkey) -> Bool {
+        guard hotkey.keyCode != UnifiedHotkey.microphoneKeyCode else { return false }
 #if APPSTORE
         // Carbon consumes the key, which a listen-only tap cannot, and needs no permission.
         if hotkey.kind == .bareKey, !hotkey.isDoubleTap, hotkey.mouseButton == nil {
@@ -3333,6 +3409,16 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
         modifierWasDown: Bool,
         keyWasDown: Bool
     ) -> KeyEventResult {
+        if hotkey.keyCode == UnifiedHotkey.microphoneKeyCode {
+            guard event.type == .keyDown || event.type == .keyUp,
+                  event.keyCode == hotkey.keyCode else { return .none }
+            if event.type == .keyUp { return keyWasDown ? .up : .none }
+            if keyWasDown { return .repeatDown }
+            let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            guard !event.isARepeat, modifiers.rawValue == hotkey.modifierFlags else { return .none }
+            return .down
+        }
+
         switch hotkey.kind {
         case .fn:
             guard event.type == .flagsChanged else { return .none }
@@ -3786,6 +3872,7 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
 
     nonisolated static func menuShortcutDescriptor(for hotkey: UnifiedHotkey) -> MenuShortcutDescriptor? {
         guard !hotkey.isDoubleTap,
+              hotkey.keyCode != UnifiedHotkey.microphoneKeyCode,
               hotkey.mouseButton == nil,
               !hotkey.isFn,
               hotkey.kind == .keyWithModifiers || hotkey.kind == .bareKey,
@@ -3851,6 +3938,7 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
     }
 
     nonisolated static func keyName(for keyCode: UInt16) -> String {
+        if keyCode == UnifiedHotkey.microphoneKeyCode { return String(localized: "Microphone key") }
         // Special keys that don't produce meaningful characters via UCKeyTranslate
         let specialKeys: [UInt16: String] = [
             0x24: "⏎", 0x30: "⇥", 0x31: "␣", 0x33: "⌫", 0x35: "⎋",
