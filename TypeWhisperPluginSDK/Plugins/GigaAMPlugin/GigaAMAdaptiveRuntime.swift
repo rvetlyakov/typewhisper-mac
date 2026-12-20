@@ -15,8 +15,11 @@ final class GigaAMAdaptiveRuntime: @unchecked Sendable {
         self.decoder = decoder
     }
 
-    static func prepare(assets: GigaAMAdaptiveAssets, cache: URL) async throws -> GigaAMAdaptiveRuntime {
+    static func prepare(
+        assets: GigaAMAdaptiveAssets, cache: URL, didVerifyAssets: @Sendable () throws -> Void = {}
+    ) async throws -> GigaAMAdaptiveRuntime {
         try assets.validate()
+        try didVerifyAssets()
         let frontend = try assets.features()
         let decoder = try assets.decoder()
         let models = try await preparedModels(source: assets.root.appendingPathComponent(GigaAMAdaptiveAssets.encoder), cache: cache)
@@ -28,7 +31,6 @@ final class GigaAMAdaptiveRuntime: @unchecked Sendable {
         let file: UInt64
         let modifiedAt: Date?
     }
-    private static let cachePublication = NSLock()
 
     private static func identity(of url: URL) throws -> CacheIdentity? {
         let manager = FileManager.default
@@ -48,8 +50,12 @@ final class GigaAMAdaptiveRuntime: @unchecked Sendable {
     private static func preparedModels(source: URL, cache: URL) async throws -> [GigaAMAdaptiveProfile: MLModel] {
         let manager = FileManager.default
         let destination = cache.appendingPathComponent("encoder-v1.mlmodelc", isDirectory: true)
-        try manager.createDirectory(at: cache, withIntermediateDirectories: true)
-        let previous = try identity(of: destination)
+        // A cancelled preparation must not recreate the cache after model removal.
+        let previous = try GigaAMAdaptiveAssets.cachePublication.withLock {
+            try Task.checkCancellation()
+            try manager.createDirectory(at: cache, withIntermediateDirectories: true)
+            return try identity(of: destination)
+        }
         if previous != nil {
             do {
                 return try await loadProfiles(from: destination)
@@ -64,7 +70,7 @@ final class GigaAMAdaptiveRuntime: @unchecked Sendable {
         try Task.checkCancellation()
         let compiled = try await MLModel.compileModel(at: source)
         defer { try? manager.removeItem(at: compiled) }
-        try cachePublication.withLock {
+        try GigaAMAdaptiveAssets.cachePublication.withLock {
             try Task.checkCancellation()
             let current = try identity(of: destination)
             guard current == previous || current == nil else { return }
@@ -99,16 +105,45 @@ final class GigaAMAdaptiveRuntime: @unchecked Sendable {
 
     func transcribe(_ samples: ArraySlice<Float>) throws -> String {
         guard !samples.isEmpty else { return "" }
-        return try lock.withLock {
-            let features = try frontend.compute(samples)
-            guard let profile = GigaAMAdaptivePolicy.profile(frameCount: features.frames),
-                  let model = models[profile] else { throw GigaAMAdaptiveError.unsupportedAudio }
-            let encoded = try Self.predict(features.values, frames: features.frames, profile: profile, model: model)
-            return decoder.text(for: try decoder.tokens(in: encoded, frames: (features.frames + 3) / 4))
+        let encoded = try encode(samples, owned: nil)
+        return decoder.text(for: try decoder.tokens(in: encoded.values, frames: encoded.frames))
+    }
+
+    /// The caller creates a new closure for each recording. It is never shared across requests.
+    /// Keep only the decoder state and token IDs, not the frame matrices of past windows.
+    func makeWindowRecognizer() -> GigaAMAdaptivePolicy.WindowRecognizer {
+        var state = GigaAMAdaptiveDecoder.Session()
+        var tokens: [Int] = []
+        return { [self] samples, window, render in
+            let encoded = try encode(samples, owned: window)
+            let next = try decoder.tokens(in: encoded.values, frames: encoded.frames, session: &state)
+            tokens.append(contentsOf: next)
+            return render ? decoder.text(for: tokens) : nil
         }
     }
 
-    private static func predict(_ mel: [Float], frames: Int, profile: GigaAMAdaptiveProfile, model: MLModel) throws -> [Float] {
+    private func encode(
+        _ samples: ArraySlice<Float>, owned window: GigaAMAdaptivePolicy.Window?
+    ) throws -> (values: [Float], frames: Int) {
+        try lock.withLock {
+            let features = try frontend.compute(samples)
+            guard let profile = GigaAMAdaptivePolicy.profile(frameCount: features.frames),
+                  let model = models[profile] else { throw GigaAMAdaptiveError.unsupportedAudio }
+            let valid = (features.frames + GigaAMAdaptivePolicy.subsampling - 1) / GigaAMAdaptivePolicy.subsampling
+            if let window, window.encodedFrameCount != valid {
+                throw GigaAMAdaptiveError.invalidTensor
+            }
+            return (
+                try Self.predict(features.values, frames: features.frames, profile: profile, model: model,
+                                 owned: window?.validFrames),
+                window?.validFrames.count ?? valid
+            )
+        }
+    }
+
+    private static func predict(
+        _ mel: [Float], frames: Int, profile: GigaAMAdaptiveProfile, model: MLModel, owned: Range<Int>? = nil
+    ) throws -> [Float] {
         let capacity = profile.rawValue
         let bins = GigaAMAdaptivePolicy.melBins
         let features = try MLMultiArray(shape: [1, NSNumber(value: bins), NSNumber(value: capacity)], dataType: .float16)
@@ -128,25 +163,31 @@ final class GigaAMAdaptiveRuntime: @unchecked Sendable {
         guard let encoded = prediction.featureValue(for: "encoded")?.multiArrayValue else {
             throw GigaAMAdaptiveError.invalidTensor
         }
-        return try unpackEncoderOutput(encoded, frames: frames, profile: profile)
+        return try unpackEncoderOutput(encoded, frames: frames, profile: profile, owned: owned)
     }
 
-    static func unpackEncoderOutput(_ encoded: MLMultiArray, frames: Int, profile: GigaAMAdaptiveProfile) throws -> [Float] {
+    static func unpackEncoderOutput(
+        _ encoded: MLMultiArray, frames: Int, profile: GigaAMAdaptiveProfile, owned: Range<Int>? = nil
+    ) throws -> [Float] {
         let width = GigaAMAdaptivePolicy.encoderWidth
         guard frames > 0, frames <= profile.rawValue, encoded.dataType == .float16,
               encoded.shape.map(\.intValue) == [1, width, profile.rawValue / 4] else {
             throw GigaAMAdaptiveError.invalidTensor
         }
         let outputFrames = (frames + 3) / 4
+        let used = owned ?? 0..<outputFrames
+        guard used.lowerBound >= 0, used.upperBound <= outputFrames, !used.isEmpty else {
+            throw GigaAMAdaptiveError.invalidTensor
+        }
         let strides = encoded.strides.map(\.intValue)
         return try encoded.withUnsafeBufferPointer(ofType: Float16.self) { buffer in
-            var values = [Float](repeating: 0, count: width * outputFrames)
+            var values = [Float](repeating: 0, count: width * used.count)
             for w in 0..<width {
-                for f in 0..<outputFrames {
-                    let value = buffer[w * strides[1] + f * strides[2]]
+                for (offset, frame) in used.enumerated() {
+                    let value = buffer[w * strides[1] + frame * strides[2]]
                     // A non-finite frame can otherwise decode as silence and bypass ONNX fallback.
                     guard value.isFinite else { throw GigaAMAdaptiveError.invalidTensor }
-                    values[w * outputFrames + f] = Float(value)
+                    values[w * used.count + offset] = Float(value)
                 }
             }
             return values

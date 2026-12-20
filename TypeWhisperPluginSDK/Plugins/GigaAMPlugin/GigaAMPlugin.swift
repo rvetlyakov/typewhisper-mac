@@ -24,16 +24,30 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
         set { activationLock.withLock { _activationID = newValue } }
     }
     fileprivate var _hfToken: String?
+    private let v4Installer: GigaAMV4ModelInstaller
+    private var rejectedV4Files: [String: GigaAMV4ModelStore.FileIdentity]?
 
     fileprivate var modelState: GigaAMModelState = .notLoaded
 
     // Type erasure at the property keeps the plugin loadable on macOS 14.
-    private let adaptivePreparation = GigaAMAdaptivePreparation<@Sendable (ArraySlice<Float>) throws -> String>()
+    private let adaptivePreparation = GigaAMAdaptivePreparation<@Sendable () -> GigaAMAdaptivePolicy.WindowRecognizer>()
     private var _processingMode = GigaAMProcessingMode.neuralEngine
+    private var accelerationTask: Task<Void, Never>?
+    private var pendingCleanup: Task<Void, Never>?
+    private var assetIdentity: [GigaAMAdaptiveAssets.Identity]?
+    private var preparationIdentity: [GigaAMAdaptiveAssets.Identity]?
+    private var accelerationProgress: Progress?
+    private var assetState: GigaAMAccelerationState = .hidden
 
     private let passiveRestoreController = PluginPassiveModelRestoreController()
     let modelLoadGate = PluginLocalInferenceGate()
     private var _explicitModelLoadTask: Task<Void, Never>?
+    private var explicitLoadModelId: String?
+    fileprivate var cancellableV4Load: Bool {
+        activationLock.withLock {
+            explicitModelLoadTask != nil && explicitLoadModelId == Self.availableModels.first { $0.files == .v4 }?.id
+        }
+    }
     private(set) var explicitModelLoadTask: Task<Void, Never>? {
         get { activationLock.withLock { _explicitModelLoadTask } }
         set { activationLock.withLock { _explicitModelLoadTask = newValue } }
@@ -51,7 +65,10 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
         }
     }
 
-    required override init() {
+    required override convenience init() { self.init(v4Installer: .init()) }
+
+    init(v4Installer: GigaAMV4ModelInstaller) {
+        self.v4Installer = v4Installer
         super.init()
     }
 
@@ -59,7 +76,9 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
         activationLock.withLock {
             activationID = UUID()
             adaptivePreparation.reset()
+            cancelAccelerationDownload()
             self.host = host
+            rejectedV4Files = nil
             // Preserve automatic acceleration for existing installations with the optional asset.
             _processingMode = (host.userDefault(forKey: "processingMode") as? String)
                 .flatMap(GigaAMProcessingMode.init(rawValue:)) ?? .neuralEngine
@@ -85,6 +104,7 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
             runtime = nil
             loadedModelId = nil
             modelState = .notLoaded
+            cancelAccelerationDownload()
             host = nil
         }
     }
@@ -96,31 +116,6 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
 
     var isConfigured: Bool {
         activationLock.withLock { runtime != nil && loadedModelId != nil }
-    }
-
-    /// Older hosts use the same unload selector for timers and explicit commands.
-    /// Only expose the override when the host can distinguish them.
-    var supportsModelRetention: Bool {
-        activationLock.withLock {
-            (host as? NSObjectProtocol)?.responds(to: NSSelectorFromString("keepsModelLoaded")) == true
-        }
-    }
-
-    private static let retentionKey = "typeWhisper.keepModelLoaded"
-
-    var keepModelLoaded: Bool {
-        get { activationLock.withLock { host?.userDefault(forKey: Self.retentionKey) as? Bool ?? false } }
-        set {
-            activationLock.withLock {
-                guard let host, supportsModelRetention, newValue != keepModelLoaded else { return }
-                host.setUserDefault(newValue ? true : nil, forKey: Self.retentionKey)
-                if newValue, host.shouldRestoreLoadedModelsPassively, !isConfigured {
-                    requestPassiveModelRestore()
-                }
-                // Cancel or re-arm the host's idle timer even for a loaded model.
-                host.notifyCapabilitiesChanged()
-            }
-        }
     }
 
     var shouldRestoreLoadedModelsPassively: Bool {
@@ -156,6 +151,7 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
             guard modelState != .loading else { throw PluginModelImportError.busy }
             guard let modelDef = Self.availableModels.first(where: { $0.id == modelId }) else { return }
 
+            if modelDef.files == .v4 { cancelAccelerationDownload() }
             if _selectedModelId == modelId || host?.userDefault(forKey: "loadedModel") as? String == modelId {
                 // A task queued on modelLoadGate has not set .loading yet.
                 // Invalidate it before removing files it could redownload.
@@ -178,6 +174,7 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
             }
 
             try deleteModelFiles(modelDef)
+            if modelDef.files == .v4 { rejectedV4Files = nil }
             host?.notifyCapabilitiesChanged()
         }
     }
@@ -203,7 +200,7 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
             let generation = activationID
             genericModelLoadTask = Task {
                 guard !Task.isCancelled, generation == activationID, host != nil else { return }
-                try? await loadModel(definition, expectedGeneration: generation)
+                try? await loadModel(definition, allowDownloads: false, expectedGeneration: generation)
             }
         }
     }
@@ -230,7 +227,7 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
         onProgress: (@Sendable (String) -> Bool)?
     ) async throws -> PluginTranscriptionResult {
         try await PluginLocalInferenceGate.shared.withLock { [self] in
-            // Keep this request on the same backend across chunks, even if the user switches.
+            // A settings change does not switch an in-flight request. An encoder failure can.
             let (runtime, accelerated) = activationLock.withLock {
                 (runtime, _processingMode == .neuralEngine && runtime?.files == .v4 ? adaptivePreparation.ready : nil)
             }
@@ -241,21 +238,22 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
             let detected = runtime.files.transcriptLanguage(for: language)
             do {
                 if let accelerated, !audio.samples.isEmpty {
-                    let progress = GigaAMTranscriptProgress()
-                    var transcript = ""
-                    let finished = try GigaAMAdaptivePolicy.transcribe(
+                    let publish = onProgress.map { progress -> (String) throws -> Void in
+                        { raw in
+                            if !progress(GigaAMVocabulary.normalizeSpacing(raw)) { throw CancellationError() }
+                        }
+                    }
+                    if let transcript = try GigaAMAdaptivePolicy.transcribe(
                         audio.samples,
-                        progressIsObservable: onProgress != nil,
-                        recognize: accelerated.value,
-                        publish: { raw in
-                            let text = GigaAMVocabulary.normalizeSpacing(raw)
-                            transcript = progress.append(progress.continuing(text))
-                            if onProgress?(transcript) == false { throw CancellationError() }
-                        },
-                        failed: { adaptivePreparation.reject(accelerated) }
-                    )
-                    if finished {
-                        return PluginTranscriptionResult(text: transcript, detectedLanguage: detected)
+                        recognize: accelerated.value(),
+                        continueOnCPU: { try runtime.transcribe(Array($0), language: language) },
+                        publish: publish,
+                        failed: { adaptivePreparation.reject(accelerated) },
+                        joinRecovery: GigaAMTranscriptProgress.joinAfterEncoderFailure
+                    ) {
+                        return PluginTranscriptionResult(
+                            text: GigaAMVocabulary.normalizeSpacing(transcript), detectedLanguage: detected
+                        )
                     }
                 }
                 // Retry from the start without carrying over the accelerated draft.
@@ -283,11 +281,142 @@ final class GigaAMPlugin: NSObject, TranscriptionEnginePlugin, TranscriptionMode
     }
 }
 
+// MARK: - Optional Core ML download
+
+extension GigaAMPlugin {
+    private var accelerationDirectory: URL? {
+        #if !APPSTORE && arch(arm64)
+        guard #available(macOS 15, *), let host,
+              let selected = Self.availableModels.first(where: { $0.id == _selectedModelId }),
+              selected.files == .v4, hasDownloadedModel(selected) else { return nil }
+        return host.pluginDataDirectory.appendingPathComponent("accelerators", isDirectory: true)
+        #else
+        return nil
+        #endif
+    }
+
+    /// Only settings ask for this state. Local discovery must never start a download or load ONNX.
+    var accelerationState: GigaAMAccelerationState {
+        activationLock.withLock {
+            guard modelState != .loading, let directory = accelerationDirectory else { return .hidden }
+            if let progress = accelerationProgress { return .downloading(progress.fractionCompleted) }
+            let assets = GigaAMAdaptiveAssets(root: directory.appendingPathComponent(GigaAMAdaptiveAssets.directoryName))
+            let identity = assets.identity
+            if assetIdentity != identity {
+                cancelAccelerationDownload()
+                assetIdentity = identity
+            }
+            if preparationIdentity != identity, adaptivePreparation.state == .ready {
+                // In-flight requests own their runtime; the next request must use ONNX.
+                adaptivePreparation.reset()
+            }
+            guard assetState == .hidden else { return assetState }
+            guard let identity else { return .available }
+            if preparationIdentity == identity {
+                // Warm-up verifies this exact set of files before loading either profile.
+                switch adaptivePreparation.state {
+                case .ready:
+                    assetState = .installed
+                    return .installed
+                case .preparing: return .checking
+                case .idle, .failed: break
+                }
+            }
+            assetState = .checking
+            accelerationTask = Task.detached(priority: .utility) { [weak self] in
+                let valid = (try? assets.validate()) != nil
+                self?.finishAcceleration(valid ? .installed : .available)
+            }
+            return .checking
+        }
+    }
+
+    @discardableResult
+    func startAccelerationDownload() -> Task<Void, Never>? {
+        #if !APPSTORE && arch(arm64)
+        if #available(macOS 15, *) { return downloadAcceleration() }
+        #endif
+        return nil
+    }
+
+    #if !APPSTORE && arch(arm64)
+    @available(macOS 15, *)
+    func downloadAcceleration(using installer: GigaAMAccelerationInstaller = .init()) -> Task<Void, Never>? {
+        activationLock.withLock {
+            guard modelState != .loading, let directory = accelerationDirectory, let host,
+                  accelerationTask == nil, assetState != .installed else { return nil }
+            let progress = Progress(totalUnitCount: 0)
+            accelerationProgress = progress
+            let previous = pendingCleanup
+            pendingCleanup = nil
+            let task = Task.detached(priority: .utility) { [weak self] in
+                // A cancelled transfer may still be unwinding its staging-directory lease.
+                await previous?.value
+                do {
+                    try Task.checkCancellation()
+                    try await installer.install(in: directory, host: host, progress: progress) { [weak self] stage, destination in
+                        guard let self else { throw CancellationError() }
+                        try self.activationLock.withLock {
+                            try Task.checkCancellation()
+                            guard self.accelerationDirectory == directory else { throw CancellationError() }
+                            if let stage { try GigaAMAccelerationInstaller.publish(stage, to: destination) }
+                            // The swap, UI verdict and prewarm are one operation with respect to Cancel.
+                            self.assetIdentity = GigaAMAdaptiveAssets(root: destination).identity
+                            self.finishAcceleration(.installed, prewarm: true)
+                        }
+                    }
+                } catch let error as PluginModelDownloadRefusedError {
+                    self?.finishAcceleration(.failed(error.localizedDescription))
+                } catch let error as PluginInsufficientDiskSpaceError {
+                    self?.finishAcceleration(.failed(error.localizedDescription))
+                } catch is GigaAMAdaptiveError {
+                    self?.finishAcceleration(.failed(String(
+                        localized: "Core ML files failed verification. Download them again.", bundle: gigaAMPluginBundle
+                    )))
+                } catch {
+                    self?.finishAcceleration(.failed(String(
+                        localized: "Could not install Core ML acceleration. Check your connection and available disk space.",
+                        bundle: gigaAMPluginBundle
+                    )))
+                }
+            }
+            accelerationTask = task
+            return task
+        }
+    }
+    #endif
+
+    func cancelAccelerationDownload() {
+        activationLock.withLock {
+            if let task = accelerationTask {
+                task.cancel()
+                if accelerationProgress != nil { pendingCleanup = task }
+            }
+            accelerationTask = nil
+            accelerationProgress = nil
+            assetState = .hidden
+        }
+    }
+
+    private func finishAcceleration(_ state: GigaAMAccelerationState, prewarm: Bool = false) {
+        activationLock.withLock {
+            // Cancellation and completion share this lock. A late task cannot affect a newer selection.
+            guard !Task.isCancelled else { return }
+            accelerationTask = nil
+            accelerationProgress = nil
+            assetState = state
+            guard state == .installed else { return }
+            if prewarm || preparationIdentity != assetIdentity { adaptivePreparation.reset() }
+            if adaptivePreparation.state == .idle { triggerPrewarmModel() }
+        }
+    }
+}
+
 // MARK: - Model Management
 
 extension GigaAMPlugin {
-    fileprivate func loadModel(_ modelDef: GigaAMModelDef, passively: Bool = false,
-                               expectedGeneration: UUID? = nil) async throws {
+    private func loadModel(_ modelDef: GigaAMModelDef, passively: Bool = false, allowDownloads: Bool = true,
+                           allowRepair: Bool = false, expectedGeneration: UUID? = nil) async throws {
         let generation = expectedGeneration ?? activationID
         try await modelLoadGate.withLock { [self] in
             try Task.checkCancellation()
@@ -296,31 +425,42 @@ extension GigaAMPlugin {
                 guard host?.shouldRestoreLoadedModelsPassively == true, !isConfigured else { return }
             }
             guard !(isConfigured && loadedModelId == modelDef.id) else { return }
-            try await performModelLoad(modelDef, allowDownloads: !passively, generation: generation)
+            try await performModelLoad(modelDef, allowDownloads: allowDownloads && !passively,
+                                       allowRepair: allowRepair && allowDownloads && !passively, generation: generation)
         }
     }
 
-    private func performModelLoad(_ modelDef: GigaAMModelDef, allowDownloads: Bool, generation: UUID) async throws {
-        try activationLock.withLock {
+    private func performModelLoad(_ modelDef: GigaAMModelDef, allowDownloads: Bool, allowRepair: Bool,
+                                  generation: UUID) async throws {
+        let (loadHost, modelsDir, token) = try activationLock.withLock {
             try Task.checkCancellation()
-            guard generation == activationID, host != nil else { throw CancellationError() }
+            guard generation == activationID, let host, let modelsDirectory else { throw CancellationError() }
+            if modelDef.files != .v4 { cancelAccelerationDownload() }
             modelState = .loading
+            return (host, modelsDirectory, _hfToken)
         }
         do {
-            let modelsDir = modelsDirectory ?? FileManager.default.temporaryDirectory
-            try? FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
-
-            let modelDirectory: URL
-            if let existing = usableModelDirectory(for: modelDef, modelsDirectory: modelsDir) {
+            let modelDirectory: URL?
+            if modelDef.files == .v4 {
+                modelDirectory = try await prepareV4Snapshot(
+                    modelDef, modelsDirectory: modelsDir, host: loadHost, token: token,
+                    allowDownloads: allowDownloads, allowRepair: allowRepair, generation: generation
+                )
+            } else if let existing = usableModelDirectory(for: modelDef, modelsDirectory: modelsDir) {
                 modelDirectory = existing
-            } else {
-                guard allowDownloads else {
-                    modelState = .notLoaded
-                    return
-                }
+            } else if allowDownloads {
                 // Refuse before the size lookup, and keep any partial cache untouched.
-                try host?.requireModelDownloadAllowed()
+                try loadHost.requireModelDownloadAllowed()
+                try FileManager.default.createDirectory(at: modelsDir, withIntermediateDirectories: true)
                 modelDirectory = try await downloadModel(modelDef, modelsDirectory: modelsDir)
+            } else {
+                modelDirectory = nil
+            }
+            guard let modelDirectory else {
+                activationLock.withLock {
+                    if generation == activationID { modelState = loadedModelId.map { .ready($0) } ?? .notLoaded }
+                }
+                return
             }
             guard let preprocessorURL = Self.preprocessorURL else {
                 throw GigaAMRuntimeError.missingOutput("preprocessor")
@@ -349,15 +489,51 @@ extension GigaAMPlugin {
                 triggerPrewarmModel()
                 host?.notifyCapabilitiesChanged()
             }
-        } catch is CancellationError {
-            if generation == activationID, host != nil {
-                modelState = loadedModelId.map { .ready($0) } ?? .notLoaded
-            }
-            throw CancellationError()
         } catch {
-            if generation == activationID { modelState = .error(error.localizedDescription) }
+            let cancelled = Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled
+            activationLock.withLock {
+                guard generation == activationID else { return }
+                modelState = cancelled ? (loadedModelId.map { .ready($0) } ?? .notLoaded) : .error(error.localizedDescription)
+            }
+            if cancelled { throw CancellationError() }
             throw error
         }
+    }
+
+    private func prepareV4Snapshot(
+        _ modelDef: GigaAMModelDef, modelsDirectory: URL, host: any HostServices, token: String?,
+        allowDownloads: Bool, allowRepair: Bool, generation: UUID
+    ) async throws -> URL? {
+        let store = GigaAMV4ModelStore(modelsDirectory: modelsDirectory)
+        if !allowRepair, store.hasSnapshotEntry,
+           activationLock.withLock({ rejectedV4Files == store.identities }) {
+            throw GigaAMV4ModelError.repairRequired
+        }
+        let inspection = try store.inspect()
+        let damaged = !inspection.complete && store.hasSnapshotEntry
+        try activationLock.withLock {
+            try Task.checkCancellation()
+            guard generation == activationID else { throw CancellationError() }
+            if inspection.complete { store.remember(inspection.verified) }
+            let rejected = damaged ? inspection.identities : nil
+            if rejectedV4Files != rejected {
+                rejectedV4Files = rejected
+                host.notifyCapabilitiesChanged()
+            }
+        }
+        if inspection.complete { return store.snapshot }
+        if damaged, !allowRepair { throw GigaAMV4ModelError.repairRequired }
+        guard allowDownloads else { return nil }
+        try await v4Installer.install(in: store, inspection: inspection, host: host,
+                                      token: token, modelName: modelDef.localizedDisplayName) { publish in
+            try activationLock.withLock {
+                try Task.checkCancellation()
+                guard generation == activationID else { throw CancellationError() }
+                try publish()
+                rejectedV4Files = nil
+            }
+        }
+        return store.snapshot
     }
 
     private func downloadModel(_ modelDef: GigaAMModelDef, modelsDirectory: URL) async throws -> URL {
@@ -445,22 +621,46 @@ extension GigaAMPlugin {
         #if !APPSTORE && arch(arm64)
         guard #available(macOS 15, *) else { return }
         activationLock.withLock {
-            guard _processingMode == .neuralEngine, runtime?.files == .v4,
+            guard _processingMode == .neuralEngine, runtime?.files == .v4, adaptivePreparation.state == .idle,
                   let directory = host?.pluginDataDirectory.appendingPathComponent("accelerators", isDirectory: true) else { return }
             let root = directory.appendingPathComponent(GigaAMAdaptiveAssets.directoryName, isDirectory: true)
             guard FileManager.default.fileExists(atPath: root.appendingPathComponent("runtime.json").path) else { return }
-            adaptivePreparation.start {
+            let assets = GigaAMAdaptiveAssets(root: root)
+            let identity = assets.identity
+            let started = adaptivePreparation.start { [weak self] in
                 let accelerated = try await GigaAMAdaptiveRuntime.prepare(
-                    assets: .init(root: root),
-                    cache: directory.appendingPathComponent("compiled-v1", isDirectory: true)
-                )
-                return { try accelerated.transcribe($0) }
+                    assets: assets,
+                    cache: directory.appendingPathComponent(GigaAMAdaptiveAssets.cacheDirectoryName, isDirectory: true)
+                ) { [weak self] in
+                    guard let self else { throw CancellationError() }
+                    try self.activationLock.withLock {
+                        try Task.checkCancellation()
+                        guard let identity, assets.identity == identity, self.preparationIdentity == identity else {
+                            throw CancellationError()
+                        }
+                        // Installation is about verified files, not a loaded Core ML graph.
+                        // Show the CPU switch even during the first (slow) compilation.
+                        if self.accelerationProgress == nil {
+                            self.accelerationTask?.cancel()
+                            self.accelerationTask = nil
+                            self.assetIdentity = identity
+                            self.assetState = .installed
+                        }
+                    }
+                }
+                return { accelerated.makeWindowRecognizer() }
             }
+            if started != nil { preparationIdentity = identity }
         }
         #endif
     }
 
     #if SWIFT_PACKAGE
+    func waitForAccelerationCheck() async {
+        let pending = activationLock.withLock { accelerationTask }
+        await pending?.value
+    }
+
     func waitForAdaptivePreparation() async -> Bool {
         await adaptivePreparation.wait()
     }
@@ -493,26 +693,50 @@ extension GigaAMPlugin {
                host?.userDefault(forKey: "loadedModel") as? String != modelId {
                 host?.setUserDefault(nil, forKey: "loadedModel")
             }
+            if modelDef.files != .v4 { cancelAccelerationDownload() }
             _selectedModelId = modelId
             host?.setUserDefault(modelId, forKey: "selectedModel")
-            // Supersede the previous request synchronously, before either task runs.
-            genericModelLoadTask?.cancel()
-            genericModelLoadTask = nil
-            explicitModelLoadTask?.cancel()
-            activationID = UUID()
-            if isConfigured, loadedModelId == modelId {
-                modelState = .ready(modelId)
-            }
-            let generation = activationID
-            explicitModelLoadTask = Task {
-                defer {
-                    activationLock.withLock {
-                        if generation == activationID { explicitModelLoadTask = nil }
-                    }
+            queueModelLoad(modelDef, allowRepair: false)
+        }
+    }
+
+    /// In settings, keep the current model loaded until the chosen one has been downloaded.
+    /// Only the explicit Repair action permits a network recovery of known bad files.
+    func requestModelLoad(_ modelId: String, repairingV4: Bool) {
+        activationLock.withLock {
+            guard modelState != .loading,
+                  let modelDef = Self.availableModels.first(where: { $0.id == modelId }) else { return }
+            queueModelLoad(modelDef, allowRepair: repairingV4)
+        }
+    }
+
+    // Called with activationLock held: supersede other queued loads before either can run.
+    private func queueModelLoad(_ modelDef: GigaAMModelDef, allowRepair: Bool) {
+        genericModelLoadTask?.cancel()
+        genericModelLoadTask = nil
+        explicitModelLoadTask?.cancel()
+        activationID = UUID()
+        modelState = isConfigured && loadedModelId == modelDef.id ? .ready(modelDef.id) : .loading
+        let generation = activationID
+        explicitLoadModelId = modelDef.id
+        explicitModelLoadTask = Task {
+            defer {
+                activationLock.withLock {
+                    if generation == activationID { explicitModelLoadTask = nil }
                 }
-                guard !Task.isCancelled, generation == activationID, host != nil else { return }
-                try? await loadModel(modelDef, expectedGeneration: generation)
             }
+            guard !Task.isCancelled, generation == activationID, host != nil else { return }
+            try? await loadModel(modelDef, allowRepair: allowRepair, expectedGeneration: generation)
+        }
+    }
+
+    func cancelExplicitModelLoad() {
+        activationLock.withLock {
+            guard let task = explicitModelLoadTask else { return }
+            activationID = UUID()
+            task.cancel()
+            explicitModelLoadTask = nil
+            modelState = loadedModelId.map { .ready($0) } ?? .notLoaded
         }
     }
 
@@ -530,6 +754,7 @@ extension GigaAMPlugin {
             loadedModelId = nil
             modelState = .notLoaded
             if clearPersistence {
+                cancelAccelerationDownload()
                 host?.setUserDefault(nil, forKey: "loadedModel")
             }
             host?.notifyCapabilitiesChanged()
@@ -546,8 +771,7 @@ extension GigaAMPlugin {
               let modelDef = Self.availableModels.first(where: { $0.id == savedId }) else {
             return
         }
-        guard allowDownloads || hasDownloadedModel(modelDef) else { return }
-        try? await loadModel(modelDef, passively: passively, expectedGeneration: generation)
+        try? await loadModel(modelDef, passively: passively, allowDownloads: allowDownloads, expectedGeneration: generation)
     }
 
     /// The downloaded model the host loads on demand, see `HostServices.modelIdLoadedOnDemand`.
@@ -563,8 +787,22 @@ extension GigaAMPlugin {
     }
 
     private func hasDownloadedModel(_ modelDef: GigaAMModelDef) -> Bool {
-        guard let modelsDirectory else { return false }
-        return usableModelDirectory(for: modelDef, modelsDirectory: modelsDirectory) != nil
+        activationLock.withLock {
+            guard let modelsDirectory else { return false }
+            if modelDef.files == .v4 {
+                let identities = GigaAMV4ModelStore(modelsDirectory: modelsDirectory).identities
+                return identities.count == GigaAMV4ModelStore.files.count && identities != rejectedV4Files
+            }
+            return usableModelDirectory(for: modelDef, modelsDirectory: modelsDirectory) != nil
+        }
+    }
+
+    func needsV4Repair(_ modelDef: GigaAMModelDef) -> Bool {
+        activationLock.withLock {
+            guard modelDef.files == .v4, let modelsDirectory else { return false }
+            let store = GigaAMV4ModelStore(modelsDirectory: modelsDirectory)
+            return store.hasSnapshotEntry && !hasDownloadedModel(modelDef)
+        }
     }
 
     private func usableModelDirectory(for modelDef: GigaAMModelDef, modelsDirectory: URL) -> URL? {
@@ -589,8 +827,32 @@ extension GigaAMPlugin {
         try? store.deleteModelFiles(for: modelDef.repoId, legacyDirectories: [])
     }
 
+    /// The plugin's manual Unload button has always deleted the selected model's
+    /// files. The host's idle timer only unloads it from memory.
+    fileprivate func unloadAndDeleteModel(_ modelDef: GigaAMModelDef) {
+        activationLock.withLock {
+            guard loadedModelId == modelDef.id, modelState != .loading else { return }
+            unloadModel(clearPersistence: true)
+            do {
+                try deleteModelFiles(modelDef)
+            } catch {
+                modelState = .error(error.localizedDescription)
+            }
+        }
+    }
+
+    fileprivate func reportModelError(_ error: Error) {
+        activationLock.withLock { modelState = .error(error.localizedDescription) }
+    }
+
     private func deleteModelFiles(_ modelDef: GigaAMModelDef) throws {
         guard let modelsDirectory else { return }
+        #if !APPSTORE && arch(arm64)
+        if #available(macOS 15, *), modelDef.files == .v4, let host {
+            // Keep the base model removable in settings if deleting the accelerator fails.
+            try GigaAMAccelerationInstaller.removeFiles(in: host.pluginDataDirectory)
+        }
+        #endif
         try PluginHuggingFaceModelStore(modelsDirectory: modelsDirectory)
             .deleteModelFiles(for: modelDef.repoId, legacyDirectories: [])
     }
@@ -643,8 +905,8 @@ extension GigaAMPlugin {
         GigaAMModelDef(
             id: "gigaam-v4-rnnt",
             displayName: "GigaAM v4 (Russian and English, with punctuation)",
-            repoId: "TypeWhisper/gigaam-v4-onnx",
-            revision: "9ae7c36c908bf7386913b447f6d9d6d2e856d3f8",
+            repoId: GigaAMV4ModelStore.repository,
+            revision: GigaAMV4ModelStore.revision,
             files: .v4,
             sizeMegabytes: 255,
             minimumRAMGigabytes: 2
@@ -685,7 +947,16 @@ final class GigaAMTranscriptProgress: @unchecked Sendable {
     /// closing a sentence, the cut fell mid-sentence, so that word is lowercased. A proper noun
     /// right after such a cut loses its capital, which is rarer than an ordinary word there.
     func continuing(_ text: String) -> String {
-        let previous = lock.withLock { parts.last }
+        Self.continuing(text, after: lock.withLock { parts.last })
+    }
+
+    static func joinAfterEncoderFailure(_ prefix: String, _ text: String) -> String {
+        let suffix = continuing(GigaAMVocabulary.normalizeSpacing(text), after: prefix)
+        if suffix.isEmpty { return prefix }
+        return prefix.isEmpty ? suffix : "\(prefix) \(suffix)"
+    }
+
+    private static func continuing(_ text: String, after previous: String?) -> String {
         guard let last = previous?.last, !".!?…".contains(last),
               let first = text.first, first.isUppercase,
               let second = text.dropFirst().first, second.isLowercase else { return text }
@@ -748,8 +1019,8 @@ private struct GigaAMSettingsView: View {
     @State private var modelState: GigaAMModelState = .notLoaded
     @State private var isPolling = false
     @State private var onDemandModelId: String?
-    @State private var keepModelLoaded = false
     @State private var processingStatus: GigaAMProcessingStatus
+    @State private var accelerationState = GigaAMAccelerationState.hidden
     @State private var hfTokenInput = ""
     @State private var showHfToken = false
     @State private var isValidatingToken = false
@@ -800,10 +1071,6 @@ private struct GigaAMSettingsView: View {
 
             processingSection
 
-            if plugin.supportsModelRetention {
-                retentionSection
-            }
-
             previewHelp
 
             if case .error(let message) = modelState {
@@ -820,7 +1087,8 @@ private struct GigaAMSettingsView: View {
         .padding()
         .onAppear {
             modelState = plugin.modelState
-            keepModelLoaded = plugin.keepModelLoaded
+            processingStatus = plugin.processingStatus
+            accelerationState = plugin.accelerationState
             onDemandModelId = plugin.modelIdLoadedOnDemand
             if let token = plugin._hfToken, !token.isEmpty {
                 hfTokenInput = token
@@ -836,6 +1104,7 @@ private struct GigaAMSettingsView: View {
         }
         .onReceive(pollTimer) { _ in
             processingStatus = plugin.processingStatus
+            accelerationState = plugin.accelerationState
             onDemandModelId = plugin.modelIdLoadedOnDemand
             guard isPolling else {
                 modelState = plugin.modelState
@@ -851,36 +1120,6 @@ private struct GigaAMSettingsView: View {
         .onChange(of: hfTokenInput) { _, newValue in
             if newValue.trimmingCharacters(in: .whitespacesAndNewlines) != storedHfToken {
                 tokenValidationResult = nil
-            }
-        }
-    }
-
-    private var retentionSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Picker(selection: Binding(
-                get: { keepModelLoaded },
-                set: { value in
-                    plugin.keepModelLoaded = value
-                    keepModelLoaded = plugin.keepModelLoaded
-                    onDemandModelId = plugin.modelIdLoadedOnDemand
-                }
-            )) {
-                Text("Follow TypeWhisper", bundle: bundle).tag(false)
-                Text("Never unload GigaAM", bundle: bundle).tag(true)
-            } label: {
-                Text("Model auto-unload", bundle: bundle)
-            }
-
-            Text("“Follow TypeWhisper” uses the app’s auto-unload setting (10 minutes of inactivity by default). “Never unload GigaAM” keeps the selected model in memory between recordings.", bundle: bundle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            if processingStatus.mode == .neuralEngine {
-                Text("For Neural Engine, we recommend “Never unload GigaAM”. This avoids preparing Core ML again after a pause but uses more memory while idle.", bundle: bundle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -904,7 +1143,60 @@ private struct GigaAMSettingsView: View {
         }
     }
 
-    private var processingSection: some View {
+    @ViewBuilder private var processingSection: some View {
+        switch accelerationState {
+        case .hidden:
+            EmptyView()
+        case .checking:
+            ProgressView {
+                Text("Checking Core ML files…", bundle: bundle)
+            }
+            .controlSize(.small)
+        case .installed:
+            processingPicker
+        case .downloading(let fraction):
+            HStack {
+                ProgressView(value: fraction) {
+                    Text("Downloading Core ML acceleration…", bundle: bundle)
+                }
+                Text(fraction, format: .percent.precision(.fractionLength(0)))
+                    .monospacedDigit()
+                Button(String(localized: "Cancel", bundle: bundle)) {
+                    plugin.cancelAccelerationDownload()
+                    accelerationState = plugin.accelerationState
+                }
+            }
+            .controlSize(.small)
+        case .available, .failed:
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    plugin.startAccelerationDownload()
+                    accelerationState = plugin.accelerationState
+                } label: {
+                    if case .failed = accelerationState {
+                        Text("Retry", bundle: bundle)
+                    } else {
+                        Text("Download Core ML acceleration", bundle: bundle)
+                    }
+                }
+                .accessibilityIdentifier("gigaam.downloadAcceleration")
+                .controlSize(.small)
+                if case .failed(let reason) = accelerationState {
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("Optional download from Hugging Face (484 MB). GigaAM v4 can use the CPU without it.", bundle: bundle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    private var processingPicker: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let mode = processingStatus.mode {
                 Picker(selection: Binding(
@@ -930,16 +1222,12 @@ private struct GigaAMSettingsView: View {
 
     @ViewBuilder private var processingExplanation: some View {
         switch processingStatus {
-        case .unsupported:
-            Text("This version of GigaAM supports CPU recognition only.", bundle: bundle)
-        case .otherModel:
-            Text("This model uses the CPU. Neural Engine acceleration is available for GigaAM v4 only.", bundle: bundle)
+        case .unsupported, .otherModel, .missingAssets:
+            EmptyView()
         case .cpu:
             Text("Uses only the CPU (ONNX). No Core ML warm-up is needed.", bundle: bundle)
         case .unloaded:
             Text("Core ML prepares when GigaAM v4 loads. Until then, recognition uses the CPU.", bundle: bundle)
-        case .missingAssets:
-            Text("The optional Core ML model is not installed. Using the CPU.", bundle: bundle)
         case .preparing:
             Text("Preparing Core ML. Recognition uses the CPU until it is ready.", bundle: bundle)
         case .ready:
@@ -1037,17 +1325,25 @@ private struct GigaAMSettingsView: View {
             Spacer()
 
             if case .loading = modelState {
-                ProgressView()
-                    .controlSize(.small)
-                    .accessibilityLabel(Text("Loading \(modelDef.localizedDisplayName)", bundle: bundle))
+                HStack {
+                    ProgressView()
+                        .controlSize(.small)
+                        .accessibilityLabel(Text("Loading \(modelDef.localizedDisplayName)", bundle: bundle))
+                    if modelDef.files == .v4, plugin.cancellableV4Load {
+                        Button(String(localized: "Cancel", bundle: bundle)) {
+                            plugin.cancelExplicitModelLoad()
+                            modelState = plugin.modelState
+                        }
+                        .controlSize(.small)
+                    }
+                }
             } else if case .ready(let loadedId) = modelState, loadedId == modelDef.id {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
                         .accessibilityLabel(Text("Loaded", bundle: bundle))
                     Button(String(localized: "Unload", bundle: bundle)) {
-                        // Keep the offline model restorable. File removal has its own confirmation in the host.
-                        plugin.triggerAutoUnload()
+                        plugin.unloadAndDeleteModel(modelDef)
                         modelState = plugin.modelState
                     }
                     .buttonStyle(.bordered)
@@ -1057,19 +1353,33 @@ private struct GigaAMSettingsView: View {
             } else if modelDef.id == onDemandModelId, modelState == .notLoaded {
                 PluginModelLoadsOnDemandStatus(bundle: bundle)
             } else {
-                Button(String(localized: "Download & Load", bundle: bundle)) {
-                    modelState = .loading
-                    isPolling = true
-                    Task {
-                        try? await plugin.loadModel(modelDef)
-                        isPolling = false
-                        modelState = plugin.modelState
+                let needsRepair = plugin.needsV4Repair(modelDef)
+                if needsRepair {
+                    Button(String(localized: "Remove", bundle: bundle), role: .destructive) {
+                        Task {
+                            do {
+                                try await plugin.deleteDownloadedModel(modelDef.id)
+                            } catch {
+                                plugin.reportModelError(error)
+                            }
+                            modelState = plugin.modelState
+                        }
+                    }
+                    .controlSize(.small)
+                }
+                Button {
+                    plugin.requestModelLoad(modelDef.id, repairingV4: needsRepair)
+                    modelState = plugin.modelState
+                } label: {
+                    if needsRepair {
+                        Text("Repair", bundle: bundle)
+                    } else {
+                        Text("Download & Load", bundle: bundle)
+                            .accessibilityLabel(Text("Download and load \(modelDef.localizedDisplayName)", bundle: bundle))
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(modelState == .loading)
-                .accessibilityLabel(Text("Download and load \(modelDef.localizedDisplayName)", bundle: bundle))
             }
         }
         .padding(.vertical, 4)

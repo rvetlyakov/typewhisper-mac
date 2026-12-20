@@ -260,11 +260,6 @@ enum ModelAutoUnloadPolicy {
         return defaults.integer(forKey: UserDefaultsKeys.modelAutoUnloadSeconds)
     }
 
-    /// The same plugin-scoped default is used by the live host and the idle timer.
-    static func keepsModelLoaded(pluginId: String, defaults: UserDefaults = .standard) -> Bool {
-        defaults.bool(forKey: "plugin.\(pluginId).typeWhisper.keepModelLoaded")
-    }
-
     static func shouldRestoreLoadedModelsPassively(defaults: UserDefaults = .standard) -> Bool {
         effectiveSeconds(defaults: defaults) == 0
     }
@@ -2220,7 +2215,7 @@ final class ModelManagerService: ObservableObject {
         guard autoUnloadUsageCounts[key] == nil else { return }
 
         let seconds = autoUnloadSeconds
-        guard seconds != 0, !keepsModelLoaded(nsPlugin) else { return }
+        guard seconds != 0 else { return }
 
         let scheduledAt = Date()
         let dueAt = seconds == -1
@@ -2265,13 +2260,6 @@ final class ModelManagerService: ObservableObject {
         autoUnloadDiagnostics.removeAll()
     }
 
-    private func keepsModelLoaded(_ plugin: NSObject) -> Bool {
-        guard let engine = plugin as? any TranscriptionEnginePlugin else { return false }
-        let pluginId = PluginManager.shared?.loadedTranscriptionPlugin(for: engine.providerId)?.id
-            ?? type(of: engine).pluginId
-        return ModelAutoUnloadPolicy.keepsModelLoaded(pluginId: pluginId)
-    }
-
     private func performAutoUnload(for key: ObjectIdentifier) {
         defer {
             autoUnloadTasks[key] = nil
@@ -2280,11 +2268,6 @@ final class ModelManagerService: ObservableObject {
 
         guard let nsPlugin = autoUnloadTargets[key]?.plugin else {
             recordAutoUnloadFired(for: key, plugin: nil, selectorResponded: false)
-            return
-        }
-        // An immediate timer can fire before the settings-change notification is delivered.
-        guard !keepsModelLoaded(nsPlugin) else {
-            autoUnloadDiagnostics[key] = nil
             return
         }
         let sel = NSSelectorFromString("triggerAutoUnload")

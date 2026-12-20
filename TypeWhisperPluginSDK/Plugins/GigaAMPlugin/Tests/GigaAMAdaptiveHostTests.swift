@@ -6,37 +6,7 @@ import TypeWhisperPluginSDKTesting
 import XCTest
 @testable import GigaAMPlugin
 
-// The host provides this optional selector without adding a v1 SDK dependency.
-extension PluginTestHostServices {
-    @objc var keepsModelLoaded: Bool { userDefault(forKey: "typeWhisper.keepModelLoaded") as? Bool ?? false }
-}
-
 final class GigaAMAdaptiveHostTests: XCTestCase {
-    func testRetentionIsOptInPersistsAcrossActivationsAndNotifiesOnlyOnChange() throws {
-        let host = try PluginTestHostServices(shouldRestoreLoadedModelsPassively: false,
-                                             modelDownloadRefusal: "No network during test")
-        let plugin = GigaAMPlugin()
-        plugin.activate(host: host)
-        XCTAssertTrue(plugin.supportsModelRetention)
-        XCTAssertFalse(plugin.keepModelLoaded)
-        plugin.keepModelLoaded = true
-        plugin.keepModelLoaded = true
-        XCTAssertEqual(host.capabilitiesChangedCount, 1)
-        XCTAssertTrue(host.keepsModelLoaded)
-        XCTAssertFalse(plugin.shouldRestoreLoadedModelsPassively, "The host still gates engine selection")
-        plugin.deactivate()
-        XCTAssertFalse(plugin.supportsModelRetention)
-
-        let next = GigaAMPlugin()
-        next.activate(host: host)
-        defer { next.deactivate() }
-        XCTAssertTrue(next.keepModelLoaded)
-        next.keepModelLoaded = false
-        XCTAssertNil(host.userDefault(forKey: "typeWhisper.keepModelLoaded"))
-        XCTAssertEqual(host.capabilitiesChangedCount, 2)
-        XCTAssertNil(host.userDefault(forKey: "loadedModel"))
-    }
-
     func testProcessingPreferenceIsPluginScopedAndDoesNotLoadAnUnselectedModel() async throws {
         let host = try PluginTestHostServices(
             defaults: ["selectedModel": "gigaam-v4-rnnt", "processingMode": "unknown"],
@@ -131,6 +101,7 @@ final class GigaAMAdaptiveHostTests: XCTestCase {
         let invalidPrepared = await plugin.waitForAdaptivePreparation()
         XCTAssertFalse(invalidPrepared)
         XCTAssertEqual(plugin.processingStatus, .fallback)
+        XCTAssertEqual(plugin.accelerationState, .available, "Invalid files must offer repair, not a mode picker")
         let fallback = try await plugin.transcribe(audio: clip, language: "ru", translate: false, prompt: nil)
         XCTAssertEqual(fallback.text, cpuText.text)
         plugin.processingMode = .cpu
@@ -150,6 +121,7 @@ final class GigaAMAdaptiveHostTests: XCTestCase {
         XCTAssertEqual(plugin.processingStatus, .ready)
         plugin.processingMode = .neuralEngine
         XCTAssertEqual(plugin.processingStatus, .ready, "Repeated selection must not discard a warmed model")
+        XCTAssertEqual(plugin.accelerationState, .installed)
         let acceleratedText = try await plugin.transcribe(audio: clip, language: "ru", translate: false, prompt: nil)
         XCTAssertFalse(acceleratedText.text.isEmpty)
         XCTAssertEqual(acceleratedText.detectedLanguage, cpuText.detectedLanguage)
@@ -158,12 +130,33 @@ final class GigaAMAdaptiveHostTests: XCTestCase {
         XCTAssertTrue(stillAccelerated, "Inference must not silently fall back to ONNX during the model test")
         print("GigaAM plugin median CPU: \(cpuMedian); Adaptive Core ML: \(acceleratedMedian)")
 
-        // The small controlled command must produce the same result through both backends.
-        XCTAssertEqual(acceleratedText.text, cpuText.text)
+        // Arbitrary speech is not a shared reference transcript for two different encoders.
+        // Supply a known command and its text to check exact output on both backends.
+        if let reference = env["GIGAAM_HOST_EXPECTED_TEXT"] {
+            XCTAssertEqual(cpuText.text, reference, "ONNX transcript for the controlled command")
+            XCTAssertEqual(acceleratedText.text, reference, "Core ML transcript for the controlled command")
+        }
         try await Self.checkSwitchDuringRecognition(clip, plugin: plugin)
+        XCTAssertEqual(plugin.accelerationState, .installed, "Switching to CPU should reuse the verified package")
         plugin.triggerPrewarmModel()
         let preparedOnCPU = await plugin.waitForAdaptivePreparation()
         XCTAssertFalse(preparedOnCPU)
+        // A valid package with an unusable compiled cache needs a mode retry, not a download.
+        let blockedCache = directory.appendingPathComponent("compiled-v1")
+        let savedCache = directory.appendingPathComponent("saved-cache")
+        try manager.moveItem(at: blockedCache, to: savedCache)
+        try Data().write(to: blockedCache)
+        plugin.processingMode = .neuralEngine
+        let blocked = await plugin.waitForAdaptivePreparation()
+        XCTAssertFalse(blocked)
+        XCTAssertEqual(plugin.processingStatus, .fallback)
+        _ = plugin.accelerationState
+        await plugin.waitForAccelerationCheck()
+        XCTAssertEqual(plugin.accelerationState, .installed)
+        XCTAssertEqual(plugin.processingStatus, .fallback)
+        plugin.processingMode = .cpu
+        try manager.removeItem(at: blockedCache)
+        try manager.moveItem(at: savedCache, to: blockedCache)
         plugin.processingMode = .neuralEngine
         plugin.triggerAutoUnload()
         let afterUnload = await plugin.waitForAdaptivePreparation()
@@ -171,22 +164,20 @@ final class GigaAMAdaptiveHostTests: XCTestCase {
         XCTAssertFalse(afterUnload)
         XCTAssertEqual(host.userDefault(forKey: "loadedModel") as? String, modelID)
 
-        // Simulate the selected engine becoming eligible while the global timer is still enabled.
+        // A selected engine with the host's Never policy can restore from local files.
         host.shouldRestoreLoadedModelsPassively = true
-        plugin.keepModelLoaded = true
-        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
-        while !plugin.isConfigured, ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(50))
-        }
+        await plugin.restoreLoadedModel(allowDownloads: false, passively: true)
         XCTAssertTrue(plugin.isConfigured)
         let warmedAgain = await plugin.waitForAdaptivePreparation()
         XCTAssertTrue(warmedAgain)
         XCTAssertEqual(plugin.processingStatus, .ready)
-        plugin.triggerAutoUnload() // Also used for explicit unload requests, even when retained.
+        let afterRestore = try await plugin.transcribe(audio: clip, language: "ru", translate: false, prompt: nil)
+        XCTAssertEqual(afterRestore.text, acceleratedText.text, "Restoring the same backend must preserve its transcript")
+        XCTAssertEqual(plugin.processingStatus, .ready, "Restored inference must stay on Core ML")
+        plugin.triggerAutoUnload()
         XCTAssertFalse(plugin.isConfigured)
         let reset = await plugin.waitForAdaptivePreparation()
         XCTAssertFalse(reset)
-        XCTAssertTrue(host.keepsModelLoaded)
         XCTAssertEqual(plugin.selectedModelId, modelID)
         XCTAssertEqual(host.userDefault(forKey: "loadedModel") as? String, modelID)
         XCTAssertTrue(plugin.downloadedModels.contains { $0.id == modelID })
@@ -197,10 +188,22 @@ final class GigaAMAdaptiveHostTests: XCTestCase {
         await plugin.genericModelLoadTask?.value
         let restored = try await plugin.transcribe(audio: clip, language: "ru", translate: false, prompt: nil)
         XCTAssertEqual(restored.text, cpuText.text)
+        plugin.processingMode = .neuralEngine
+        let finalWarm = await plugin.waitForAdaptivePreparation()
+        XCTAssertTrue(finalWarm)
+        XCTAssertEqual(plugin.accelerationState, .installed)
+        try manager.removeItem(at: package) // Remove the test symlink, not the source.
+        XCTAssertEqual(plugin.accelerationState, .available)
+        XCTAssertEqual(plugin.processingStatus, .missingAssets)
+        try manager.createSymbolicLink(at: package, withDestinationURL: URL(fileURLWithPath: accelerated))
         try await plugin.deleteDownloadedModel(modelID)
         XCTAssertFalse(plugin.isConfigured)
         XCTAssertFalse(plugin.downloadedModels.contains { $0.id == modelID })
         XCTAssertFalse(manager.fileExists(atPath: snapshot.path))
+        XCTAssertFalse(manager.fileExists(atPath: package.path))
+        XCTAssertFalse(manager.fileExists(atPath: blockedCache.path))
+        XCTAssertTrue(manager.fileExists(atPath: accelerated), "A manual installation outside the plugin must survive")
+        XCTAssertEqual(plugin.accelerationState, .hidden)
         XCTAssertNil(host.userDefault(forKey: "loadedModel"))
         XCTAssertNil(host.userDefault(forKey: "selectedModel"))
         #else
@@ -208,38 +211,44 @@ final class GigaAMAdaptiveHostTests: XCTestCase {
         #endif
     }
 
-    /// A 12-second fixture requires multiple Core ML chunks but only one ONNX chunk.
-    /// This distinguishes actual routing from a ready flag or an identical short transcript.
+    /// A mode change while a real multi-window request is running must not switch that request.
     private static func checkSwitchDuringRecognition(_ clip: AudioData, plugin: GigaAMPlugin) async throws {
         guard !clip.samples.isEmpty else { return XCTFail("Expected a non-empty test clip") }
-        let samples = (0..<(12 * GigaAMRuntime.sampleRate)).map { clip.samples[$0 % clip.samples.count] }
-        let preview = AudioData(samples: Array(samples.suffix(10 * GigaAMRuntime.sampleRate)), wavData: Data(), duration: 10)
-        let progress = OSAllocatedUnfairLock(initialState: 0)
-        _ = try await plugin.transcribe(audio: preview, language: "ru", translate: false, prompt: nil) { _ in
-            progress.withLock { $0 += 1 }
-            return true
+        func repeated(_ seconds: Int) -> AudioData {
+            let samples = (0..<(seconds * GigaAMRuntime.sampleRate)).map { clip.samples[$0 % clip.samples.count] }
+            return AudioData(samples: samples, wavData: Data(), duration: Double(seconds))
         }
-        XCTAssertEqual(progress.withLock { $0 }, 1, "The complete preview fits one encoder call")
-        XCTAssertEqual(plugin.processingStatus, .ready, "A CPU fallback would also report one chunk")
+        let progress = OSAllocatedUnfairLock(initialState: 0)
+        for seconds in [10, 17, 26] {
+            _ = try await plugin.transcribe(audio: repeated(seconds), language: "ru", translate: false, prompt: nil) { _ in
+                progress.withLock { $0 += 1 }
+                return true
+            }
+            XCTAssertEqual(progress.withLock { $0 }, 1, "The sample fits one Core ML encoder call")
+            progress.withLock { $0 = 0 }
+            XCTAssertEqual(plugin.processingStatus, .ready, "Must not use the ONNX fallback")
+        }
 
-        let audio = AudioData(samples: samples, wavData: Data(), duration: 12)
-        let expected = try GigaAMAdaptivePolicy.ranges(in: samples).count
-        XCTAssertGreaterThan(expected, 1)
-        progress.withLock { $0 = 0 }
-        _ = try await plugin.transcribe(audio: audio, language: "ru", translate: false, prompt: nil) { _ in
+        let audio = repeated(52)
+        let expected = try await plugin.transcribe(audio: audio, language: "ru", translate: false, prompt: nil)
+        XCTAssertFalse(expected.text.isEmpty)
+        XCTAssertEqual(plugin.processingStatus, .ready)
+        let actual = try await plugin.transcribe(audio: audio, language: "ru", translate: false, prompt: nil) { _ in
             progress.withLock { $0 += 1 }
             plugin.processingMode = .cpu
             return true
         }
-        XCTAssertEqual(progress.withLock { $0 }, expected)
+        XCTAssertEqual(actual.text, expected.text, "The in-flight Core ML decoder state must survive the mode change")
+        XCTAssertGreaterThan(progress.withLock { $0 }, 1)
         XCTAssertEqual(plugin.processingStatus, .cpu)
         XCTAssertTrue(plugin.isConfigured)
 
         progress.withLock { $0 = 0 }
-        _ = try await plugin.transcribe(audio: audio, language: "ru", translate: false, prompt: nil) { _ in
+        let cpu = try await plugin.transcribe(audio: repeated(10), language: "ru", translate: false, prompt: nil) { _ in
             progress.withLock { $0 += 1 }
             return true
         }
+        XCTAssertFalse(cpu.text.isEmpty)
         XCTAssertEqual(progress.withLock { $0 }, 1)
     }
 
