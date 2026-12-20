@@ -43908,6 +43908,40 @@
         }
       }
     },
+    "Choose either the microphone key or standalone Fn so Fn + F5 stays available." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wähle entweder die Mikrofontaste oder die einzelne Fn-Taste, damit Fn + F5 verfügbar bleibt."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fn + F5 を使えるように、マイクキーと Fn キー単独のどちらか一方を選んでください。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "要保留 Fn + F5，请在麦克风键和单独的 Fn 键中任选其一。"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Elige la tecla del micrófono o Fn por sí sola para que Fn + F5 siga disponible."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Чтобы Fn + F5 работало как обычно, назначьте либо клавишу микрофона, либо отдельную клавишу Fn."
+          }
+        }
+      }
+    },
     "Remove the standalone Fn shortcut first so Fn + F5 stays available." : {
       "localizations" : {
         "de" : {

@@ -84,6 +84,17 @@ struct UnifiedHotkey: Equatable, Hashable, Sendable, Codable {
         mouseButton = try container.decodeIfPresent(UInt16.self, forKey: .mouseButton)
     }
 
+    // Distinct key codes, but Apple sends Fn flagsChanged *before* Fn+F5.
+    // This is not a duplicate assignment: never steal the other shortcut.
+    func interferesWithFnF5(_ other: UnifiedHotkey) -> Bool {
+#if APPSTORE
+        false
+#else
+        (isFn && other.keyCode == Self.microphoneKeyCode)
+            || (keyCode == Self.microphoneKeyCode && other.isFn)
+#endif
+    }
+
     func conflicts(with other: UnifiedHotkey) -> Bool {
         if self == other { return true }
         guard keyCode == other.keyCode,
@@ -1107,6 +1118,25 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
         setupMonitor()
     }
 
+    // Assess the proposed final configuration, not the old key being replaced.
+    func fnF5Conflict(
+        adding proposed: [UnifiedHotkey], replacing old: [UnifiedHotkey] = [],
+        excludingWorkflowId: UUID? = nil
+    ) -> Bool {
+        guard proposed.contains(where: { $0.isFn || $0.keyCode == UnifiedHotkey.microphoneKeyCode }) else { return false }
+        var remaining = slots.values.flatMap { $0.compactMap(\.hotkey) }
+            + workflowSlots.filter { $0.key != excludingWorkflowId }.values.flatMap { $0.map(\.hotkey) }
+        for key in old {
+            if let index = remaining.firstIndex(of: key) { remaining.remove(at: index) }
+        }
+        remaining += proposed
+        return proposed.contains { key in remaining.contains(where: key.interferesWithFnF5) }
+    }
+
+    static var fnF5ConflictMessage: String {
+        String(localized: "Choose either the microphone key or standalone Fn so Fn + F5 stays available.")
+    }
+
     func updateHotkey(_ hotkey: UnifiedHotkey, for slotType: HotkeySlotType) {
         setHotkeys([hotkey], for: slotType)
     }
@@ -1285,6 +1315,10 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
     }
 
     private func setHotkeys(_ hotkeys: [UnifiedHotkey], for slotType: HotkeySlotType) {
+        let old = self.hotkeys(for: slotType)
+        let added = hotkeys.filter { !old.contains($0) }
+        let removed = old.filter { !hotkeys.contains($0) }
+        guard !fnF5Conflict(adding: added, replacing: removed) else { return }
         cancelPendingHybridModifierHold()
 
         let uniqueHotkeys = Self.uniqueHotkeys(hotkeys)
@@ -1522,6 +1556,10 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
 
     /// Assigns shortcuts to a module's hotkey action. Another action loses the ones it had.
     func setHotkeys(_ hotkeys: [UnifiedHotkey], forModuleAction id: String) {
+        let old = self.hotkeys(forModuleAction: id)
+        let added = hotkeys.filter { !old.contains($0) }
+        let removed = old.filter { !hotkeys.contains($0) && moduleActionByHotkey[$0] == id }
+        guard !fnF5Conflict(adding: added, replacing: removed) else { return }
         cancelPendingHybridModifierHold()
         let hotkeys = Self.uniqueHotkeys(hotkeys)
         for other in moduleActionIDs where other != id {
@@ -3155,6 +3193,13 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
         state: inout SlotState,
         fnTriggerMode: FnTriggerMode
     ) -> (keyDown: Bool, keyUp: Bool, shouldSuppress: Bool) {
+        // Old/imported preferences can contain both bindings. Preserve them on disk,
+        // but do not start a new Fn action before seeing whether F5 follows.
+        // An already-held Fn still gets its release.
+        if hotkey.isFn, !state.fnWasDown, event.type == .flagsChanged,
+           event.modifierFlags.contains(.function), fnF5Conflict(adding: [hotkey]) {
+            return (false, false, false)
+        }
         // A compatibility-monitor copy can arrive after recovery cleared the
         // held state and after the dispatch dedup window expired. The original
         // event timestamp still identifies the press across every binding kind.
