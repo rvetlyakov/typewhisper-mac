@@ -340,6 +340,10 @@ struct AudioRecorderView: View {
                 viewModel.reconcileSelectionWithAvailablePlugins()
             }
 
+            if let liveSubtitles = LiveSubtitlesService.shared {
+                LiveSubtitlesSettingsSection(service: liveSubtitles)
+            }
+
             RecorderFolderSettingsSection(
                 store: ServiceContainer.shared.recorderFolderStore,
                 isLocked: isEditingLocked || viewModel.retranscribingRecordingURL != nil,
@@ -620,7 +624,7 @@ private struct RecordingRow: View {
                         .lineLimit(1)
 
                     HStack(spacing: 12) {
-                        Label(formattedDate(item.date), systemImage: "calendar")
+                        Label(formattedDate(item.startedAt), systemImage: "calendar")
                         Label(viewModel.formattedDuration(item.duration), systemImage: "clock")
                             .accessibilityLabel(localizedAppText(
                                 "Duration \(recorderSpokenDuration(item.duration))",
@@ -963,7 +967,9 @@ private struct RecordingRow: View {
             load: { await controller.meetingCandidates(forRecordingFrom: recording.start, duration: recording.duration) },
             requestAccess: { await controller.requestCalendarAccessForRecordings() },
             openCalendarSettings: { controller.openCalendarPrivacySettings() },
-            choose: { _ = viewModel.setMeeting($0, for: item) }
+            choose: { viewModel.setMeeting($0, for: item) },
+            // `dismiss` does not close a popover on macOS; its presenting state does.
+            close: { showsMeetingPicker = false }
         )
     }
 
@@ -1013,7 +1019,7 @@ private func recordingMeetingTitle(_ meeting: CalendarMeetingTranscriptMetadata)
         : title
 }
 
-private var recordingMeetingRemoveTitle: String {
+var recordingMeetingRemoveTitle: String {
     localizedAppText(
         "Remove Meeting",
         de: "Meeting entfernen",
@@ -1027,14 +1033,34 @@ private var recordingMeetingRemoveTitle: String {
 /// Lists the calendar events of the recording's day to link it to, those during the
 /// recording first, with the linked one checked and a way to remove the link.
 struct RecordingMeetingPicker: View {
-    let current: CalendarMeetingTranscriptMetadata?
     let recording: DateInterval
     let load: () async -> RecordingMeetingCandidates
     let requestAccess: () async -> Void
     let openCalendarSettings: () -> Void
-    let choose: (CalendarMeetingTranscriptMetadata?) -> Void
+    /// Links the recording to the event, or removes the link; `false` if that failed.
+    let choose: (CalendarMeetingTranscriptMetadata?) -> Bool
+    let close: () -> Void
     @State private var candidates: RecordingMeetingCandidates?
-    @Environment(\.dismiss) private var dismiss
+    /// The linked event, which follows a choice while the picker is still visible.
+    @State private var current: CalendarMeetingTranscriptMetadata?
+
+    init(
+        current: CalendarMeetingTranscriptMetadata?,
+        recording: DateInterval,
+        load: @escaping () async -> RecordingMeetingCandidates,
+        requestAccess: @escaping () async -> Void,
+        openCalendarSettings: @escaping () -> Void,
+        choose: @escaping (CalendarMeetingTranscriptMetadata?) -> Bool,
+        close: @escaping () -> Void
+    ) {
+        self.recording = recording
+        self.load = load
+        self.requestAccess = requestAccess
+        self.openCalendarSettings = openCalendarSettings
+        self.choose = choose
+        self.close = close
+        _current = State(initialValue: current)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -1052,13 +1078,7 @@ struct RecordingMeetingPicker: View {
 
             if current != nil {
                 Divider()
-                Button(role: .destructive) {
-                    choose(nil)
-                    dismiss()
-                } label: {
-                    Label(recordingMeetingRemoveTitle, systemImage: "calendar.badge.minus")
-                }
-                .buttonStyle(.borderless)
+                RecordingMeetingRemoveButton { select(nil) }
             }
         }
         .padding(12)
@@ -1185,11 +1205,15 @@ struct RecordingMeetingPicker: View {
                     time: timeRange(of: event),
                     isCurrent: current?.isSameEvent(as: event) == true
                 ) {
-                    choose(event)
-                    dismiss()
+                    select(event)
                 }
             }
         }
+    }
+
+    private func select(_ event: CalendarMeetingTranscriptMetadata?) {
+        if choose(event) { current = event }
+        close()
     }
 
     private func timeRange(of event: CalendarMeetingTranscriptMetadata) -> String {
@@ -1233,6 +1257,29 @@ private struct RecordingMeetingRow: View {
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
         .accessibilityAddTraits(isCurrent ? .isSelected : [])
+    }
+}
+
+/// Removes the link, highlighted on hover like the event rows above it.
+private struct RecordingMeetingRemoveButton: View {
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(role: .destructive, action: action) {
+            Label(recordingMeetingRemoveTitle, systemImage: "calendar.badge.minus")
+                .foregroundStyle(.red)
+                .padding(.vertical, 4)
+                .padding(.horizontal, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(Color.primary.opacity(isHovered ? 0.08 : 0))
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }
 

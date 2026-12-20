@@ -14035,7 +14035,17 @@ final class TypeWhisperIntegrationTests: XCTestCase {
         }
         context.textInsertionService.accessibilityGrantedOverride = true
         context.textInsertionService.selectedTextOverride = { nil }
-        context.textInsertionService.pasteSimulatorOverride = {}
+        // A word after the cursor would legitimately add a separator. Use an empty
+        // field rather than the focused text on the Mac running this test.
+        let field = AXUIElementCreateApplication(getpid())
+        var fieldText = ""
+        context.textInsertionService.focusedTextElementOverride = { field }
+        context.textInsertionService.focusedTextStateOverride = { _ in
+            (value: fieldText, selectedText: nil, selectedRange: NSRange(location: fieldText.utf16.count, length: 0))
+        }
+        context.textInsertionService.pasteSimulatorOverride = {
+            fieldText = pasteboard.string(forType: .string) ?? ""
+        }
 
         let sessionID = context.dictationViewModel.apiStartRecording()
         await context.dictationViewModel.testingWaitForRecordingStart()
@@ -14051,6 +14061,7 @@ final class TypeWhisperIntegrationTests: XCTestCase {
         let session = try XCTUnwrap(context.dictationViewModel.apiDictationSession(id: sessionID))
         XCTAssertEqual(session.status, .completed)
         XCTAssertEqual(pasteboard.string(forType: .string), "transcribed")
+        XCTAssertEqual(fieldText, "transcribed")
         XCTAssertEqual(session.transcription?.text, "transcribed")
         XCTAssertEqual(context.historyService.recentRecords.first?.finalText, "transcribed")
         XCTAssertEqual(
@@ -17115,6 +17126,106 @@ final class TypeWhisperIntegrationTests: XCTestCase {
         )
         XCTAssertEqual(context.dictationViewModel.actionFeedbackActionTitle, openRecoveryTitle)
         XCTAssertFalse(context.dictationViewModel.actionFeedbackIsError)
+    }
+
+    /// Issue #2239: a take of 5 s or more judged to hold no speech keeps its recording and
+    /// writes what the level check read to the error log; a shorter one leaves nothing behind.
+    @MainActor
+    func testNoSpeechTakeKeepsRecoveryRecordingOnlyFromFiveSeconds() async throws {
+        let longTake = try await finishNoSpeechTake(seconds: 10)
+        let noSpeechMessage = try TestSupport.localizedCatalogValueForCurrentLocale(for: "No speech detected")
+        let recoveryMessage = try TestSupport.localizedCatalogValueForCurrentLocale(
+            for: "The recording was saved to Dictation Recovery."
+        )
+        let openRecoveryTitle = try TestSupport.localizedCatalogValueForCurrentLocale(for: "Open Recovery")
+        XCTAssertEqual(longTake.status, .failed)
+        XCTAssertEqual(longTake.error, noSpeechMessage)
+        XCTAssertEqual(longTake.engineCalls, 0)
+        XCTAssertEqual(longTake.recoveryCount, 1)
+        XCTAssertEqual(longTake.feedback, "\(noSpeechMessage)\n\(recoveryMessage)")
+        XCTAssertEqual(longTake.actionTitle, openRecoveryTitle)
+        let entry = try XCTUnwrap(longTake.errorLogEntries.first)
+        XCTAssertEqual(longTake.errorLogEntries.count, 1)
+        XCTAssertEqual(entry.category, "recording")
+        XCTAssertEqual(entry.message, noSpeechMessage)
+        XCTAssertEqual(
+            entry.code,
+            "no-speech-detected; duration=10.0s; peakLevel=0.0020; input=builtIn; voiceProcessing=false"
+        )
+
+        let shortTake = try await finishNoSpeechTake(seconds: 3)
+        XCTAssertEqual(shortTake.status, .failed)
+        XCTAssertEqual(shortTake.error, noSpeechMessage)
+        XCTAssertEqual(shortTake.recoveryCount, 0)
+        XCTAssertEqual(shortTake.feedback, noSpeechMessage)
+        XCTAssertNil(shortTake.actionTitle)
+        XCTAssertTrue(shortTake.errorLogEntries.isEmpty)
+    }
+
+    /// Stops a dictation of constant quiet samples below every no-speech level.
+    @MainActor
+    private func finishNoSpeechTake(seconds: Double) async throws -> (
+        status: DictationSessionSnapshot.Status?,
+        error: String?,
+        feedback: String?,
+        actionTitle: String?,
+        engineCalls: Int,
+        recoveryCount: Int,
+        errorLogEntries: [ErrorLogEntry]
+    ) {
+        let appSupportDirectory = try TestSupport.makeTemporaryDirectory()
+        let recoveryStore = DictationRecoveryAudioStore(
+            directory: appSupportDirectory.appendingPathComponent("dictation-recovery", isDirectory: true),
+            retentionPolicy: .never
+        )
+        var dictationContext: DictationContext?
+        defer {
+            dictationContext = nil
+            MockTranscriptionPlugin.reset()
+            TestSupport.remove(appSupportDirectory)
+        }
+
+        MockTranscriptionPlugin.reset()
+        // A fake built-in default input pins the route, so the Mac's real input cannot change the log.
+        let inputDeviceID: AudioDeviceID = 70_902
+        dictationContext = Self.makeDictationContext(
+            appSupportDirectory: appSupportDirectory,
+            audioDeviceTransportResolver: FakeAudioDeviceTransportResolver(
+                transports: [inputDeviceID: kAudioDeviceTransportTypeBuiltIn]
+            ),
+            audioDeviceBluetoothInputRouteStabilizer: FakeBluetoothInputRouteStabilizer { _, _ in true },
+            audioDeviceDefaultInputController: APIFakeAudioInputDeviceDefaultController(defaultInputDeviceID: inputDeviceID),
+            audioRecordingBluetoothInputRouteStabilizer: FakeBluetoothInputRouteStabilizer { _, _ in true },
+            audioRecordingRecoveryAudioStore: recoveryStore
+        )
+        let context = try XCTUnwrap(dictationContext)
+        context.audioDeviceService.inputDevices = [
+            AudioInputDevice(deviceID: inputDeviceID, name: "Test Microphone", uid: "no-speech-test-microphone")
+        ]
+        let samples = [Float](repeating: 0.002, count: Int(seconds * AudioRecordingService.targetSampleRate))
+        context.audioRecordingService.hasMicrophonePermissionOverride = true
+        context.audioRecordingService.inputAvailabilityOverride = { _ in true }
+        context.audioRecordingService.startRecordingOverride = {}
+        context.audioRecordingService.stopRecordingOverride = { _ in samples }
+        context.textInsertionService.captureActiveAppOverride = { ("Notes", "com.apple.Notes", nil) }
+        context.textInsertionService.selectedTextOverride = { nil }
+
+        let sessionID = context.dictationViewModel.apiStartRecording()
+        await context.dictationViewModel.testingWaitForRecordingStart()
+        recoveryStore.append(samples)
+        _ = context.dictationViewModel.apiStopRecording()
+        await Self.waitForDictationSessionToFinish(context.dictationViewModel, id: sessionID)
+
+        let session = context.dictationViewModel.apiDictationSession(id: sessionID)
+        return (
+            session?.status,
+            session?.error,
+            context.dictationViewModel.actionFeedbackMessage,
+            context.dictationViewModel.actionFeedbackActionTitle,
+            MockTranscriptionPlugin.transcribeCallCount,
+            recoveryStore.recoveryURLs.count,
+            ErrorLogService(appSupportDirectory: appSupportDirectory).entries
+        )
     }
 
     /// An API start replaces the Dictation Recovery banner and keeps the saved recording (#1959).
