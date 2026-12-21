@@ -258,6 +258,37 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
         }
     }
 
+#if !APPSTORE
+    /// Opt-in: until enabled, Toggle keeps firing immediately on key-down.
+    @Published var microphoneKeyHoldForSiri = UserDefaults.standard.bool(forKey: UserDefaultsKeys.microphoneKeyHoldForSiri) {
+        didSet {
+            UserDefaults.standard.set(microphoneKeyHoldForSiri, forKey: UserDefaultsKeys.microphoneKeyHoldForSiri)
+            if !microphoneKeyHoldForSiri { cancelMicrophoneSiriGesture() }
+            let enabled = microphoneKeyHoldForSiri
+            rawMicrophone.withLock { $0.enabled = enabled }
+        }
+    }
+
+    /// The app's gesture threshold, not a published macOS Siri timing.
+    static let microphoneSiriHoldNanoseconds: UInt64 = 500_000_000
+    private struct MicrophoneSiriPress {
+        let began: UInt64
+        let allowSiri: Bool
+        var holdHandled = false
+    }
+    // Captured at the tap, before any main-queue delay. A consumed virtual microphone
+    // key may not appear in CGEventSource.keyState, even while the user is holding it.
+    // No character, other key or event object is retained.
+    private struct RawMicrophoneEdge: Sendable { var enabled: Bool; var down: UInt64? }
+    private let rawMicrophone = OSAllocatedUnfairLock(initialState: RawMicrophoneEdge(
+        enabled: UserDefaults.standard.bool(forKey: UserDefaultsKeys.microphoneKeyHoldForSiri), down: nil))
+    private var microphoneSiriPress: MicrophoneSiriPress?
+    private var microphoneSiriTimer: DispatchWorkItem?
+    private var microphoneSiriEpoch: UInt64 = 0
+    private(set) var microphoneSiriGeneration: UInt64 = 0
+    var onMicrophoneKeySiriHold: (() -> Void)?
+#endif
+
     var onDictationStart: ((UInt64) -> Void)?
     /// Delivered on the main thread for a confirmed shortcut, before its action.
     var onHotkeyAction: (() -> Void)?
@@ -1195,6 +1226,9 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
     }
 
     func cancelDictation() {
+#if !APPSTORE
+        cancelMicrophoneSiriGesture()
+#endif
         cancelPendingHybridModifierHold()
         isActive = false
         activeSlotType = nil
@@ -1208,6 +1242,9 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
     }
 
     private func resetPausedDictationHotkeyState() {
+#if !APPSTORE
+        cancelMicrophoneSiriGesture()
+#endif
         cancelPendingHybridModifierHold()
 
         for slotType in HotkeySlotType.allCases where slotType.startsDictation {
@@ -1486,6 +1523,9 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
     }
 
     private func tearDownMonitor() {
+#if !APPSTORE
+        cancelMicrophoneSiriGesture()
+#endif
         cancelPendingHybridModifierHold()
         isEscapeKeySuppressed = false
         suppressedSubmitKeyCodes.removeAll()
@@ -1960,6 +2000,9 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
             }
 
             if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+#if !APPSTORE
+                service.rawMicrophone.withLock { $0.down = nil }
+#endif
                 service.reenableEventTapAfterSystemDisable(byTimeout: type == .tapDisabledByTimeout)
                 return Unmanaged.passUnretained(event)
             }
@@ -2132,6 +2175,9 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
     /// key repeat and the hotkey is silently swallowed. This is what previously
     /// left toggle-mode dictations stuck in recording after a missed stop press.
     private func resyncHotkeyStateAfterEventTapRecovery() {
+#if !APPSTORE
+        cancelMicrophoneSiriGesture()
+#endif
         let flags = modifierFlagsStateProvider()
         var resyncedCount = 0
 
@@ -2234,6 +2280,9 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
     /// main thread does not pick it up within `eventTapDecisionTimeout` of the event.
     private nonisolated func decideEventTapEvent(_ event: CGEvent) -> Bool {
         nonisolated(unsafe) let event = event
+#if !APPSTORE
+        observeMicrophoneTapEdge(event)
+#endif
 #if APPSTORE
         // A listen-only tap ignores the result, so it never has to wait for the main thread.
         let generation = eventTapHandle.generation
@@ -2301,6 +2350,9 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
     private nonisolated static let eventTapMaximumQueueAge: UInt64 = 10_000_000_000
 
     private func finishEventTapMainThreadStall(_ stall: EventTapMainThreadGate.Stall) {
+#if !APPSTORE
+        cancelMicrophoneSiriGesture()
+#endif
         logger.warning(
             "Main thread was unresponsive for \(Int(stall.duration * 1000))ms; \(stall.releasedEvents) input event(s) passed the hotkey event tap undecided"
         )
@@ -2353,6 +2405,15 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
             == TextInsertionService.simulatedClipboardShortcutEventMarker {
             return false
         }
+#if !APPSTORE
+        // A chord isn't a request to dictate or to open Siri. Fn alone can be emitted
+        // by the microphone key itself, and an actual Fn+F5 has a different key code.
+        if microphoneSiriPress != nil,
+           (event.type == .keyDown && event.keyCode != UnifiedHotkey.microphoneKeyCode
+            || event.type == .flagsChanged && !event.modifierFlags.intersection([.command, .option, .shift, .control]).isEmpty) {
+            cancelMicrophoneSiriGesture()
+        }
+#endif
         if passesToIndicatorMenu(event) {
             return false
         }
@@ -2450,6 +2511,7 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
                     shouldSuppress = true
                 }
                 dispatchGlobalMatch(
+                    event: event,
                     slotType: slotType,
                     hotkey: hotkey,
                     keyDown: keyDown,
@@ -2733,12 +2795,21 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
     }
 
     private func dispatchGlobalMatch(
+        event: NSEvent,
         slotType: HotkeySlotType,
         hotkey: UnifiedHotkey,
         keyDown: Bool,
         keyUp: Bool,
         source: HotkeyEventSource
     ) {
+#if !APPSTORE
+        if microphoneKeyHoldForSiri, slotType == .toggle, hotkey == .microphoneKey {
+            if keyDown || keyUp {
+                handleMicrophoneSiriEvent(event, isDown: keyDown, source: source)
+            }
+            return
+        }
+#endif
         if keyDown, shouldDispatch(
             target: .slot(slotType),
             phase: .down,
@@ -2769,6 +2840,93 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
             }
         }
     }
+
+#if !APPSTORE
+    private nonisolated func observeMicrophoneTapEdge(_ event: CGEvent) {
+        guard event.type == .keyDown || event.type == .keyUp,
+              event.getIntegerValueField(.keyboardEventKeycode) == Int64(UnifiedHotkey.microphoneKeyCode) else { return }
+        let up = event.type == .keyUp
+        guard up || event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return }
+        let stamp = event.timestamp
+        rawMicrophone.withLock { if $0.enabled { $0.down = up ? nil : stamp } }
+    }
+
+    // Runs during the main-thread event decision. Only bounded state updates happen here;
+    // dictation callbacks and Siri's Accessibility interaction run outside the event tap.
+    private func handleMicrophoneSiriEvent(_ event: NSEvent, isDown: Bool, source: HotkeyEventSource) {
+        guard source == .eventTap, canSuppressExternalKeyEvents else {
+            cancelMicrophoneSiriGesture()
+            return
+        }
+        let stamp = Self.eventTapDecisionStart(eventTimestamp: event.cgEvent?.timestamp ?? 0, now: Self.requestTimestamp())
+        if isDown {
+            guard microphoneSiriPress == nil else { return }
+            microphoneSiriGeneration &+= 1
+            microphoneSiriPress = .init(began: stamp, allowSiri: !isActive)
+            let epoch = microphoneSiriEpoch
+            let timer = DispatchWorkItem { [weak self] in
+                guard let self, self.microphoneSiriEpoch == epoch,
+                      self.microphoneSiriPress?.began == stamp,
+                      self.rawMicrophone.withLock({ $0.down }) == stamp else { return }
+                self.handleMicrophoneSiriHold()
+            }
+            microphoneSiriTimer = timer
+            DispatchQueue.main.asyncAfter(deadline: DispatchTime(uptimeNanoseconds: stamp + Self.microphoneSiriHoldNanoseconds), execute: timer)
+            return
+        }
+
+        guard let press = microphoneSiriPress else { return }
+        microphoneSiriTimer?.cancel()
+        microphoneSiriTimer = nil
+        microphoneSiriPress = nil
+        guard !press.holdHandled, stamp >= press.began else { return }
+        let long = stamp - press.began >= Self.microphoneSiriHoldNanoseconds
+        let epoch = microphoneSiriEpoch
+        performHotkeyAction(source: source, releasedHotkey: .microphoneKey) { [weak self] in
+            guard let self, self.microphoneSiriEpoch == epoch, self.canHandleMicrophoneSiriGesture else { return }
+            if long {
+                if press.allowSiri && !self.isActive { self.onMicrophoneKeySiriHold?() }
+            } else {
+                self.handleKeyDown(slotType: .toggle, hotkey: .microphoneKey, requestTimestamp: stamp)
+            }
+        }
+    }
+
+    private var canHandleMicrophoneSiriGesture: Bool {
+        microphoneKeyHoldForSiri && !dictationHotkeysPaused
+            && hotkeys(for: .toggle).contains(.microphoneKey) && canSuppressExternalKeyEvents
+    }
+
+    /// Rechecked on the main queue immediately before the menu button is activated.
+    var canInvokeMicrophoneSiri: Bool { canHandleMicrophoneSiriGesture && !isActive }
+
+    /// A hold is consumed even if Siri is unavailable. It never turns into a short
+    /// toggle on release or takes the microphone away from a recording in progress.
+    private func handleMicrophoneSiriHold() {
+        guard let press = microphoneSiriPress, !press.holdHandled else { return }
+        microphoneSiriPress?.holdHandled = true
+        guard canHandleMicrophoneSiriGesture, press.allowSiri, !isActive else { return }
+        onMicrophoneKeySiriHold?()
+    }
+
+    /// Sleep and screen lock can lose the key-up without disabling the event tap.
+    func invalidateMicrophoneSiriGestureForSessionChange() {
+        guard microphoneKeyHoldForSiri else { return }
+        cancelMicrophoneSiriGesture()
+        if let index = slots[.toggle]?.firstIndex(where: { $0.hotkey == .microphoneKey }) {
+            slots[.toggle]?[index].resetTransientState()
+        }
+    }
+
+    private func cancelMicrophoneSiriGesture() {
+        rawMicrophone.withLock { $0.down = nil }
+        microphoneSiriGeneration &+= 1
+        microphoneSiriEpoch &+= 1
+        microphoneSiriPress = nil
+        microphoneSiriTimer?.cancel()
+        microphoneSiriTimer = nil
+    }
+#endif
 
     private func dispatchProfileMatch(
         profileId: UUID,
@@ -3052,9 +3210,18 @@ final class HotkeyService: ObservableObject, @unchecked Sendable {
         loadHotkeys()
     }
 
+#if !APPSTORE
+    func observePendingMicrophoneEventForTesting(_ event: NSEvent) {
+        if let cg = event.cgEvent { observeMicrophoneTapEdge(cg) }
+    }
+#endif
+
     @discardableResult
     func processEventForTesting(_ event: NSEvent, source: HotkeyEventSource) -> Bool {
-        handleEvent(event, source: source)
+#if !APPSTORE
+        if source == .eventTap { observePendingMicrophoneEventForTesting(event) }
+#endif
+        return handleEvent(event, source: source)
     }
 
     func processGlobalEventForTesting(_ event: NSEvent) {

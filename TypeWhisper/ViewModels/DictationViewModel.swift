@@ -1937,6 +1937,13 @@ final class DictationViewModel: ObservableObject {
         }
     }
 
+#if !APPSTORE
+    var canAskSiriFromMicrophoneKey: Bool {
+        hotkeyService.canInvokeMicrophoneSiri && state == .idle && recordingStartTask == nil
+            && pendingHotkeyDictationStart == nil && !audioRecordingService.isRecording
+    }
+#endif
+
     private func setupBindings() {
         Publishers.CombineLatest3(
             audioDeviceService.$selectedDeviceUID.removeDuplicates(),

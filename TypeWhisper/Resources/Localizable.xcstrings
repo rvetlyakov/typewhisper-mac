@@ -43840,6 +43840,74 @@
         }
       }
     },
+    "Hold for Siri (experimental)" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Zum Öffnen von Siri gedrückt halten (experimentell)"
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "長押しでSiriを開く（実験的機能）"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "长按打开 Siri（实验性功能）"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Mantener pulsada para abrir Siri (experimental)"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Удерживать для вызова Siri (экспериментально)"
+          }
+        }
+      }
+    },
+    "Tap and release to start or stop TypeWhisper. When not recording, hold for half a second to open Siri. Siri must be on and its icon visible in the menu bar." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Drücke die Taste kurz und lass sie los, um die Aufnahme in TypeWhisper zu starten oder zu stoppen. Wenn keine Aufnahme läuft, halte die Taste eine halbe Sekunde lang gedrückt, um Siri zu öffnen. Siri muss aktiviert und ihr Symbol in der Menüleiste sichtbar sein."
+          }
+        },
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "キーを短く押して放すと、TypeWhisperの録音を開始または停止します。録音していないときに0.5秒長押しするとSiriが開きます。Siriをオンにし、メニューバーにSiriのアイコンを表示してください。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "短按并松开可开始或停止 TypeWhisper 录音。未录音时，长按半秒可打开 Siri。请先启用 Siri，并在菜单栏中显示其图标。"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pulsa y suelta la tecla para iniciar o detener el dictado en TypeWhisper. Si no estás grabando, mantenla pulsada medio segundo para abrir Siri. Activa Siri y muestra su icono en la barra de menús."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Коротко нажмите и отпустите клавишу, чтобы начать или остановить диктовку в TypeWhisper. Когда запись не идёт, удерживайте клавишу полсекунды, чтобы открыть Siri. Для этого включите Siri и добавьте её значок в строку меню."
+          }
+        }
+      }
+    },
     "The microphone key requires Accessibility access." : {
       "localizations" : {
         "de" : {

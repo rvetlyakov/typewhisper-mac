@@ -393,6 +393,20 @@ final class ServiceContainer: ObservableObject {
         )
         liveSubtitlesService = LiveSubtitlesService(modelManager: modelManagerService)
         liveSubtitlesService.observeRecorder(audioRecorderViewModel.$state.eraseToAnyPublisher())
+
+#if !APPSTORE
+        hotkeyService.onMicrophoneKeySiriHold = { [weak dictationViewModel, weak audioRecorderViewModel,
+                                                   weak liveSubtitlesService, weak hotkeyService] in
+            guard let generation = hotkeyService?.microphoneSiriGeneration else { return }
+            let allowed: @MainActor @Sendable () -> Bool = { [weak dictationViewModel, weak audioRecorderViewModel,
+                                                               weak liveSubtitlesService, weak hotkeyService] in
+                hotkeyService?.microphoneSiriGeneration == generation
+                    && dictationViewModel?.canAskSiriFromMicrophoneKey == true
+                    && audioRecorderViewModel?.state == .idle && liveSubtitlesService?.isActive == false
+            }
+            if allowed() { SiriMenuButton.activateIfAvailable(whileAllowed: allowed) }
+        }
+#endif
         let speakerCoordinator = SpeakerTranscriptCoordinator(
             historyService: historyService,
             providerSource: { PluginManager.shared?.speakerDiarizationProviders.first },

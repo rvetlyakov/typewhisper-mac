@@ -206,6 +206,17 @@ struct MicrophoneKeyPicker: View {
             }
             .disabled(hotkeys.currentMode != nil || (selection == nil && !canAssign))
 
+            if selection == .toggle && !needsPermission {
+                Toggle(String(localized: "Hold for Siri (experimental)"), isOn: $hotkeys.microphoneKeyHoldForSiri)
+                    .disabled(hotkeys.currentMode != nil || conflict != nil)
+                if hotkeys.microphoneKeyHoldForSiri {
+                    Text(String(localized: "Tap and release to start or stop TypeWhisper. When not recording, hold for half a second to open Siri. Siri must be on and its icon visible in the menu bar."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
             if needsPermission {
                 Text(String(localized: "The microphone key requires Accessibility access."))
                     .font(.caption)
