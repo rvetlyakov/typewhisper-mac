@@ -1,3 +1,4 @@
+import CoreML
 import Foundation
 import XCTest
 import WhisperKit
@@ -46,8 +47,315 @@ private final class FailingChunkWhisperKit: WhisperKit, @unchecked Sendable {
     }
 }
 
+/// One token per character, so a prompt's token count is its length.
+private final class CharacterTokenizer: WhisperTokenizer {
+    let specialTokens = SpecialTokens(
+        endToken: 50257, englishToken: 50259, noSpeechToken: 50363, noTimestampsToken: 50364,
+        specialTokenBegin: 50257, startOfPreviousToken: 50362, startOfTranscriptToken: 50258,
+        timeTokenBegin: 50365, transcribeToken: 50360, translateToken: 50359, whitespaceToken: 220
+    )
+    let allLanguageTokens: Set<Int> = [50259]
+
+    func encode(text: String) -> [Int] { text.unicodeScalars.map { Int($0.value) } }
+    func decode(tokens: [Int]) -> String {
+        String(String.UnicodeScalarView(tokens.compactMap { UnicodeScalar(UInt32($0)) }))
+    }
+    func convertTokenToId(_ token: String) -> Int? { nil }
+    func convertIdToToken(_ id: Int) -> String? { nil }
+    func splitToWordTokens(tokenIds: [Int]) -> (words: [String], wordTokens: [[Int]]) { ([], []) }
+}
+
+/// Answers with `heard` without a prompt and with `heardWithTerms` with one, or fails
+/// with a prompt when `failsWithTerms` is set.
+private final class DictionaryTermsWhisperKit: WhisperKit, @unchecked Sendable {
+    var heard = ""
+    var heardWithTerms = ""
+    var failsWithTerms = false
+    private let state = OSAllocatedUnfairLock(initialState: [DecodingOptions]())
+    var requests: [DecodingOptions] { state.withLock { $0 } }
+
+    override func runTranscribeTask(
+        audioArray: [Float],
+        decodeOptions: DecodingOptions? = nil,
+        callback: TranscriptionCallback = nil,
+        segmentCallback: SegmentDiscoveryCallback? = nil
+    ) async throws -> [TranscriptionResult] {
+        if let decodeOptions { state.withLock { $0.append(decodeOptions) } }
+        if failsWithTerms, decodeOptions?.promptTokens != nil {
+            throw WhisperError.decodingLogitsFailed("Unable to decode logits from the model output")
+        }
+        let text = decodeOptions?.promptTokens == nil ? heard : heardWithTerms
+        let segment = TranscriptionSegment(start: 0, end: 2, text: text)
+        return [TranscriptionResult(text: text, segments: [segment], language: "no", timings: TranscriptionTimings())]
+    }
+}
+
+/// Records how its models are loaded, without loading any.
+private final class LoadRecordingWhisperKit: WhisperKit, @unchecked Sendable {
+    private let loads = OSAllocatedUnfairLock(initialState: [Bool]())
+    /// One entry per load: whether it only prewarmed the models.
+    var recordedPrewarmModes: [Bool] { loads.withLock { $0 } }
+
+    override func loadModels(prewarmMode: Bool = false) async throws {
+        loads.withLock { $0.append(prewarmMode) }
+    }
+}
+
+/// Counts how often it encodes and answers each time with a new array.
+private final class CountingAudioEncoder: AudioEncoding, WhisperMLModel {
+    var model: MLModel?
+    var embedSize: Int? { 1 }
+    private(set) var encodings = 0
+
+    func encodeFeatures(_ features: any FeatureExtractorOutputType) async throws -> (any AudioEncoderOutputType)? {
+        encodings += 1
+        return try MLMultiArray(shape: [1], dataType: .float32)
+    }
+}
+
 @MainActor
 final class WhisperKitPluginLifecycleTests: XCTestCase {
+    private static let homelabTerms = "RayNAS, Proxmox, OPNsense, Mosjøen, Home Assistant, TrueNAS, Grafana, WireGuard"
+
+    private func makeDictionaryTermsEngine(heard: String, heardWithTerms: String) async throws -> DictionaryTermsWhisperKit {
+        let engine = try await DictionaryTermsWhisperKit(WhisperKitConfig(load: false, download: false))
+        engine.tokenizer = CharacterTokenizer()
+        engine.heard = heard
+        engine.heardWithTerms = heardWithTerms
+        return engine
+    }
+
+    func testDictationWithoutWordsCloseToATermIsTranscribedOnceWithoutThem() async throws {
+        let engine = try await makeDictionaryTermsEngine(
+            heard: "Jeg skal handle melk og brød etter jobb i dag.",
+            heardWithTerms: "unexpected"
+        )
+
+        let result = try await WhisperKitPlugin.transcribe(
+            with: engine,
+            samples: [Float](repeating: 0, count: 3 * WhisperKit.sampleRate),
+            options: WhisperKitPlugin.decodingOptions(language: "no", translate: false),
+            prompt: Self.homelabTerms
+        )
+
+        XCTAssertEqual(result.text, "Jeg skal handle melk og brød etter jobb i dag.")
+        XCTAssertEqual(engine.requests.count, 1)
+        XCTAssertNil(engine.requests.first?.promptTokens)
+    }
+
+    func testDictationCloseToTermsIsTranscribedAgainWithOnlyThoseTerms() async throws {
+        let engine = try await makeDictionaryTermsEngine(
+            heard: "Kan du sjekke opp en sense før vi kjører til Morsjøen?",
+            heardWithTerms: "Kan du sjekke OPNsense før vi kjører til Mosjøen?"
+        )
+
+        let result = try await WhisperKitPlugin.transcribe(
+            with: engine,
+            samples: [Float](repeating: 0, count: 3 * WhisperKit.sampleRate),
+            options: WhisperKitPlugin.decodingOptions(language: "no", translate: false),
+            prompt: Self.homelabTerms
+        )
+
+        XCTAssertEqual(result.text, "Kan du sjekke OPNsense før vi kjører til Mosjøen?")
+        XCTAssertEqual(engine.requests.count, 2)
+        let prompt = engine.requests.last?.promptTokens.map { CharacterTokenizer().decode(tokens: $0) }
+        XCTAssertEqual(
+            prompt?.trimmingCharacters(in: .whitespaces),
+            "The audio may contain these names or technical terms: OPNsense, Mosjøen."
+        )
+    }
+
+    func testDictationKeepsTheFirstPassWhenTheSecondComesBackEmpty() async throws {
+        let engine = try await makeDictionaryTermsEngine(
+            heard: "Kan du sjekke opp en sense før vi kjører til Morsjøen?",
+            heardWithTerms: ""
+        )
+
+        let result = try await WhisperKitPlugin.transcribe(
+            with: engine,
+            samples: [Float](repeating: 0, count: 3 * WhisperKit.sampleRate),
+            options: WhisperKitPlugin.decodingOptions(language: "no", translate: false),
+            prompt: Self.homelabTerms
+        )
+
+        XCTAssertEqual(result.text, "Kan du sjekke opp en sense før vi kjører til Morsjøen?")
+        XCTAssertEqual(engine.requests.count, 2)
+    }
+
+    func testDictationKeepsTheFirstPassWhenTheSecondFails() async throws {
+        let engine = try await makeDictionaryTermsEngine(
+            heard: "Kan du sjekke opp en sense før vi kjører til Morsjøen?",
+            heardWithTerms: "unexpected"
+        )
+        engine.failsWithTerms = true
+
+        let result = try await WhisperKitPlugin.transcribe(
+            with: engine,
+            samples: [Float](repeating: 0, count: 3 * WhisperKit.sampleRate),
+            options: WhisperKitPlugin.decodingOptions(language: "no", translate: false),
+            prompt: Self.homelabTerms
+        )
+
+        XCTAssertEqual(result.text, "Kan du sjekke opp en sense før vi kjører til Morsjøen?")
+        XCTAssertEqual(engine.requests.count, 2)
+    }
+
+    func testTermWithACommaFromTheHostsHintsStaysOneTerm() async throws {
+        let engine = try await makeDictionaryTermsEngine(
+            heard: "Ich rufe bei Smith Jones und Co an.",
+            heardWithTerms: "Ich rufe bei Smith, Jones & Co an."
+        )
+
+        let result = try await WhisperKitPlugin.transcribe(
+            with: engine,
+            samples: [Float](repeating: 0, count: 3 * WhisperKit.sampleRate),
+            options: WhisperKitPlugin.decodingOptions(language: "de", translate: false),
+            prompt: "Smith, Jones & Co, OPNsense",
+            dictionaryTermHints: [PluginDictionaryTermHint(text: "Smith, Jones & Co"), PluginDictionaryTermHint(text: "OPNsense")]
+        )
+
+        XCTAssertEqual(result.text, "Ich rufe bei Smith, Jones & Co an.")
+        XCTAssertEqual(engine.requests.count, 2)
+        let prompt = engine.requests.last?.promptTokens.map { CharacterTokenizer().decode(tokens: $0) }
+        XCTAssertEqual(
+            prompt?.trimmingCharacters(in: .whitespaces),
+            "The audio may contain these names or technical terms: Smith, Jones & Co."
+        )
+    }
+
+    func testHintsOnlyCountForAPromptThatListsTheSameTerms() {
+        let hints = [PluginDictionaryTermHint(text: "Smith, Jones & Co"), PluginDictionaryTermHint(text: "OPNsense")]
+
+        XCTAssertEqual(
+            WhisperKitPlugin.dictionaryTerms(fromPrompt: "Smith, Jones & Co, OPNsense", hints: hints),
+            ["Smith, Jones & Co", "OPNsense"]
+        )
+        XCTAssertNil(WhisperKitPlugin.dictionaryTerms(fromPrompt: "Use British spelling.\nSmith, Jones & Co, OPNsense", hints: hints))
+    }
+
+    func testDictationThatAlreadyWritesItsTermsIsNotTranscribedAgain() async throws {
+        let engine = try await makeDictionaryTermsEngine(
+            heard: "Home Assistant viser at Grafana er nede.",
+            heardWithTerms: "unexpected"
+        )
+
+        let result = try await WhisperKitPlugin.transcribe(
+            with: engine,
+            samples: [Float](repeating: 0, count: 3 * WhisperKit.sampleRate),
+            options: WhisperKitPlugin.decodingOptions(language: "no", translate: false),
+            prompt: Self.homelabTerms
+        )
+
+        XCTAssertEqual(result.text, "Home Assistant viser at Grafana er nede.")
+        XCTAssertEqual(engine.requests.count, 1)
+    }
+
+    func testTermPromptKeepsTheInstructionAndFirstTermsWithinWhisperKitsPromptTokens() throws {
+        let terms = (1...20).map { "Term\($0)Name" }
+
+        let conditioning = try XCTUnwrap(WhisperKitPlugin.termConditioning(terms, tokenizer: CharacterTokenizer()))
+
+        // WhisperKit keeps only the last 111 prompt tokens, so a longer prompt lost its start.
+        XCTAssertLessThanOrEqual(conditioning.tokens.count, WhisperKitPlugin.maxPromptTokens)
+        XCTAssertEqual(WhisperKitPlugin.maxPromptTokens, 111)
+        XCTAssertEqual(
+            conditioning.text,
+            "The audio may contain these names or technical terms: Term1Name, Term2Name, Term3Name, Term4Name, Term5Name."
+        )
+    }
+
+    func testTermSelectionFindsMisheardTermsButNotOrdinaryWords() {
+        let terms = ["RayNAS", "OPNsense", "WireGuard", "Vaultwarden", "Immich", "AWS"]
+
+        XCTAssertEqual(
+            WhisperKitTermSelection.termsToCondition(terms, transcript: "Kan du sjekke opp en sense i dag?"),
+            ["OPNsense"]
+        )
+        XCTAssertEqual(
+            WhisperKitTermSelection.termsToCondition(terms, transcript: "Jeg bruker Veiergard og Væltvarden."),
+            ["WireGuard", "Vaultwarden"]
+        )
+        XCTAssertEqual(WhisperKitTermSelection.termsToCondition(terms, transcript: "Ich melde mich morgen."), [])
+        // Short terms need their spelling, so "was" does not bring in "AWS".
+        XCTAssertEqual(WhisperKitTermSelection.termsToCondition(terms, transcript: "Was ist das?"), [])
+        XCTAssertEqual(WhisperKitTermSelection.termsToCondition(terms, transcript: "Das läuft auf aws."), ["AWS"])
+    }
+
+    func testTermSelectionFindsTermsInTextWithoutSpaces() {
+        XCTAssertEqual(
+            WhisperKitTermSelection.termsToCondition(["Kubernetes"], transcript: "我们使用Kubernets来管理所有的服务器和容器"),
+            ["Kubernetes"]
+        )
+        XCTAssertEqual(
+            WhisperKitTermSelection.termsToCondition(["Kubernetes"], transcript: "我们使用Kubernetes来管理所有的服务器和容器"),
+            []
+        )
+    }
+
+    func testTermSelectionFindsShortTermsSpelledLetterByLetter() {
+        let terms = ["NASA", "HTTP", "GPT4"]
+
+        XCTAssertEqual(WhisperKitTermSelection.termsToCondition(terms, transcript: "This is an N A S A project."), ["NASA"])
+        XCTAssertEqual(WhisperKitTermSelection.termsToCondition(terms, transcript: "Please use G P T 4 for this."), ["GPT4"])
+        XCTAssertEqual(WhisperKitTermSelection.termsToCondition(terms, transcript: "Use H T T here."), [])
+    }
+
+    func testTermInsideALongerWordDoesNotCountAsWritten() {
+        XCTAssertEqual(
+            WhisperKitTermSelection.termsToCondition(["Xcode"], transcript: "The Xcodebuild script launches xcode."),
+            ["Xcode"]
+        )
+        XCTAssertEqual(
+            WhisperKitTermSelection.termsToCondition(["Xcode"], transcript: "The Xcodebuild script launches Xcode."),
+            []
+        )
+    }
+
+    func testPromptPrefillingDecoderFeedsEveryForcedTokenButTheLast() {
+        let tokenizer = CharacterTokenizer()
+        let special = tokenizer.specialTokens
+
+        // WhisperKit's loop then starts at the last forced token, as it does without a
+        // prompt, so its checks see the first token it writes.
+        XCTAssertEqual(
+            WhisperKitPromptPrefillingDecoder.tokensToPrefill(
+                of: [special.startOfPreviousToken, 70, 71, special.startOfTranscriptToken, 50288, special.transcribeToken, special.timeTokenBegin],
+                tokenizer: tokenizer
+            ),
+            [special.startOfPreviousToken, 70, 71, special.startOfTranscriptToken, 50288, special.transcribeToken]
+        )
+        XCTAssertNil(
+            WhisperKitPromptPrefillingDecoder.tokensToPrefill(
+                of: [special.startOfTranscriptToken, 50288, special.transcribeToken, special.timeTokenBegin],
+                tokenizer: tokenizer
+            )
+        )
+    }
+
+    nonisolated func testAudioEncoderReusesItsOutputOnlyForTheSameFeatures() async throws {
+        func features(_ values: [Float]) throws -> MLMultiArray {
+            let array = try MLMultiArray(shape: [NSNumber(value: values.count)], dataType: .float32)
+            for (index, value) in values.enumerated() { array[index] = NSNumber(value: value) }
+            return array
+        }
+        let base = CountingAudioEncoder()
+        let encoder = WhisperKitReusingAudioEncoder(base: base)
+
+        // The dictionary retry computes the same features again, in a new array.
+        let first = try await encoder.encodeFeatures(features([0.1, 0.2, 0.3])) as? MLMultiArray
+        let again = try await encoder.encodeFeatures(features([0.1, 0.2, 0.3])) as? MLMultiArray
+        XCTAssertEqual(base.encodings, 1)
+        XCTAssertTrue(first === again)
+
+        let other = try await encoder.encodeFeatures(features([0.1, 0.2, 0.4])) as? MLMultiArray
+        XCTAssertEqual(base.encodings, 2)
+        XCTAssertFalse(other === first)
+
+        encoder.unloadModel()
+        _ = try await encoder.encodeFeatures(features([0.1, 0.2, 0.4]))
+        XCTAssertEqual(base.encodings, 3)
+    }
+
     private final class MockEventBus: EventBusProtocol {
         @discardableResult
         func subscribe(handler: @escaping @Sendable (TypeWhisperEvent) async -> Void) -> UUID { UUID() }
@@ -64,7 +372,16 @@ final class WhisperKitPluginLifecycleTests: XCTestCase {
         var activeAppName: String?
         var availableRuleNames: [String] = []
         var shouldRestoreLoadedModelsPassively: Bool
-        var modelDownloadRefusal: String?
+        var refusalReason: String?
+        /// Runs when the plugin checks whether it may download, which happens during a model load.
+        var onModelDownloadCheck: (() -> Void)?
+        var modelDownloadRefusal: String? {
+            get {
+                onModelDownloadCheck?()
+                return refusalReason
+            }
+            set { refusalReason = newValue }
+        }
         private(set) var capabilitiesChangedCount = 0
 
         init(
@@ -495,6 +812,28 @@ final class WhisperKitPluginLifecycleTests: XCTestCase {
         plugin.deactivate()
     }
 
+    func testImportWithMissingFilesStaysListedAndCanBeRemoved() async throws {
+        let host = try makeHost(shouldRestoreLoadedModelsPassively: false)
+        defer { TestSupport.remove(host.pluginDataDirectory) }
+        let modelId = "custom-\(UUID().uuidString.lowercased())"
+        let directory = host.pluginDataDirectory.appendingPathComponent("custom-models/\(modelId)")
+        // AudioEncoder and MelSpectrogram went missing outside the app.
+        try FileManager.default.createDirectory(
+            at: directory.appendingPathComponent("TextDecoder.mlmodelc"), withIntermediateDirectories: true
+        )
+        let metadata = #"{"id":"\#(modelId)","displayName":"Broken","modelType":"whisperkit_coreml","origin":"local","bytes":0}"#
+        try Data(metadata.utf8).write(to: directory.appendingPathComponent("typewhisper-import.json"))
+
+        let plugin = WhisperKitPlugin()
+        plugin.activate(host: host)
+
+        XCTAssertEqual(plugin.availableModels.first { $0.id == modelId }?.downloaded, false)
+        XCTAssertFalse(plugin.downloadedModels.contains { $0.id == modelId })
+        try await plugin.deleteDownloadedModel(modelId)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+        XCTAssertFalse(plugin.availableModels.contains { $0.id == modelId })
+    }
+
     func testWhisperKitExposesPreferredModelRestoreSelector() {
         let plugin = WhisperKitPlugin()
 
@@ -566,6 +905,107 @@ final class WhisperKitPluginLifecycleTests: XCTestCase {
         XCTAssertEqual(plugin.activeModelUseCountForTesting, 0)
         XCTAssertEqual(host.userDefault(forKey: "loadedModel") as? String, modelId)
         XCTAssertEqual(host.capabilitiesChangedCount, 1)
+    }
+
+    @MainActor
+    func testRejectedImportStaysLoadedUntilItsTranscriptionEnds() async throws {
+        let modelId = "custom-\(UUID().uuidString.lowercased())"
+        let host = try makeHost(shouldRestoreLoadedModelsPassively: false)
+        defer { TestSupport.remove(host.pluginDataDirectory) }
+        let plugin = WhisperKitPlugin()
+        plugin.activate(host: host)
+        plugin.setModelStateForTesting(.ready(modelId), loadedModelId: modelId)
+        plugin.beginModelUseForTesting()
+
+        let unload = Task { await plugin.unloadModelWhenIdleForTesting(modelId) }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(plugin.loadedModelIdForTesting, modelId)
+
+        plugin.endModelUseForTesting()
+        await unload.value
+        XCTAssertNil(plugin.loadedModelIdForTesting)
+        XCTAssertEqual(plugin.activeModelUseCountForTesting, 0)
+    }
+
+    /// Imports a folder whose load fails offline: without a tokenizer it needs a download, which
+    /// the host refuses. `duringLoad` runs while the validation load checks that download; it can
+    /// unload the model or cancel the import.
+    @MainActor
+    private func importModelThatFailsToLoad(
+        previousModelId: String,
+        duringLoad: ((WhisperKitPlugin, _ cancelImport: () -> Void) -> Void)? = nil
+    ) async throws -> (MockHostServices, WhisperKitPlugin) {
+        // Passive restores run; the previous model is not downloaded, so they load nothing.
+        let host = try makeHost(
+            defaults: ["selectedModel": previousModelId, "loadedModel": previousModelId],
+            shouldRestoreLoadedModelsPassively: true
+        )
+        host.modelDownloadRefusal = "Your organization does not allow model downloads."
+        let folder = host.pluginDataDirectory.appendingPathComponent("source/NBWhisper")
+        for name in WhisperKitModelImport.requiredModelNames {
+            let model = folder.appendingPathComponent("\(name).mlmodelc")
+            try FileManager.default.createDirectory(at: model, withIntermediateDirectories: true)
+            try Data("x".utf8).write(to: model.appendingPathComponent("coremldata.bin"))
+        }
+        let plugin = WhisperKitPlugin()
+        plugin.activate(host: host)
+        await waitForRestoreLoadedModelInvocationCount(plugin, toBecome: 1)
+        let candidate = try await plugin.inspectImportSource(.folder(folder), token: nil)
+        final class TaskBox { var task: Task<PluginModelInfo, Error>? }
+        let box = TaskBox()
+        if let duringLoad {
+            host.onModelDownloadCheck = { [weak host] in
+                host?.onModelDownloadCheck = nil
+                duringLoad(plugin) { box.task?.cancel() }
+            }
+        }
+        box.task = Task { try await plugin.importModel(candidate, token: nil) }
+        if case .success = await box.task!.result {
+            XCTFail("The import should fail")
+        }
+        XCTAssertTrue(plugin.importedModels.isEmpty)
+        return (host, plugin)
+    }
+
+    @MainActor
+    func testImportThatFailsToLoadGivesBackTheSavedModel() async throws {
+        let previousModelId = "openai_whisper-tiny"
+        let (host, plugin) = try await importModelThatFailsToLoad(previousModelId: previousModelId)
+        defer { plugin.deactivate(); TestSupport.remove(host.pluginDataDirectory) }
+
+        XCTAssertEqual(host.userDefault(forKey: "selectedModel") as? String, previousModelId)
+        XCTAssertEqual(host.userDefault(forKey: "loadedModel") as? String, previousModelId)
+        XCTAssertEqual(plugin.selectedModelId, previousModelId)
+        // The previous model is asked to load again.
+        await waitForRestoreLoadedModelInvocationCount(plugin, toBecome: 2)
+    }
+
+    @MainActor
+    func testUnloadDuringAFailingImportStaysUnloaded() async throws {
+        let previousModelId = "openai_whisper-tiny"
+        let (host, plugin) = try await importModelThatFailsToLoad(previousModelId: previousModelId) { plugin, _ in
+            plugin.unloadModel()
+        }
+        defer { plugin.deactivate(); TestSupport.remove(host.pluginDataDirectory) }
+
+        XCTAssertNil(host.userDefault(forKey: "loadedModel") as? String)
+        XCTAssertEqual(host.userDefault(forKey: "selectedModel") as? String, previousModelId)
+        XCTAssertEqual(plugin.selectedModelId, previousModelId)
+        // The selection comes back without loading the model.
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(plugin.restoreLoadedModelInvocationCountForTesting, 1)
+    }
+
+    @MainActor
+    func testImportCancelledWhileItsLoadFailsGivesBackTheSavedModel() async throws {
+        let previousModelId = "openai_whisper-tiny"
+        let (host, plugin) = try await importModelThatFailsToLoad(previousModelId: previousModelId) { _, cancelImport in
+            cancelImport()
+        }
+        defer { plugin.deactivate(); TestSupport.remove(host.pluginDataDirectory) }
+
+        XCTAssertEqual(host.userDefault(forKey: "loadedModel") as? String, previousModelId)
+        XCTAssertEqual(host.userDefault(forKey: "selectedModel") as? String, previousModelId)
     }
 
     func testEndingModelUseCannotUnderflowActiveUseCount() {
@@ -871,11 +1311,7 @@ final class WhisperKitPluginLifecycleTests: XCTestCase {
         defer { TestSupport.remove(host.pluginDataDirectory) }
         host.modelDownloadRefusal = reason
         _ = try makeUsableWhisperModelDirectory(host: host, modelId: modelId)
-        // Where WhisperKit caches the tokenizer of every large-v3 variant on the first load.
-        let tokenizerDirectory = host.pluginDataDirectory
-            .appendingPathComponent("models/models/openai/whisper-large-v3", isDirectory: true)
-        try FileManager.default.createDirectory(at: tokenizerDirectory, withIntermediateDirectories: true)
-        try Data("{}".utf8).write(to: tokenizerDirectory.appendingPathComponent("tokenizer.json"))
+        try makeLocalLargeV3Tokenizer(host: host)
         let plugin = WhisperKitPlugin()
         plugin.activate(host: host)
         defer { plugin.deactivate() }
@@ -887,6 +1323,40 @@ final class WhisperKitPluginLifecycleTests: XCTestCase {
             return XCTFail("Expected Core ML to reject the placeholder model: \(plugin.settingsModelState)")
         }
         XCTAssertNotEqual(message, reason)
+    }
+
+    func testModelIsLoadedOnceAndReadyForTheFirstTranscription() async throws {
+        let modelId = "openai_whisper-large-v3_turbo"
+        let host = try makeHost(defaults: ["loadedModel": modelId],
+                                shouldRestoreLoadedModelsPassively: false)
+        defer { TestSupport.remove(host.pluginDataDirectory) }
+        // Keeps the test offline: the files are loaded as they are.
+        host.modelDownloadRefusal = "Your organization does not allow model downloads."
+        _ = try makeUsableWhisperModelDirectory(host: host, modelId: modelId)
+        try makeLocalLargeV3Tokenizer(host: host)
+        let plugin = WhisperKitPlugin()
+        var kit: LoadRecordingWhisperKit?
+        plugin.makeWhisperKit = { config in
+            let made = try await LoadRecordingWhisperKit(config)
+            kit = made
+            return made
+        }
+        plugin.activate(host: host)
+        defer { plugin.deactivate() }
+
+        await plugin.restoreLoadedModel(allowDownloads: true)
+
+        XCTAssertEqual(plugin.settingsModelState, .ready(modelId))
+        // After a prewarm, WhisperKit would load the models again for the first transcription.
+        XCTAssertEqual(kit?.recordedPrewarmModes, [false])
+    }
+
+    /// Where WhisperKit caches the tokenizer of every large-v3 variant on the first load.
+    private func makeLocalLargeV3Tokenizer(host: MockHostServices) throws {
+        let directory = host.pluginDataDirectory
+            .appendingPathComponent("models/models/openai/whisper-large-v3", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: directory.appendingPathComponent("tokenizer.json"))
     }
 
     private func makeUsableWhisperModelDirectory(
