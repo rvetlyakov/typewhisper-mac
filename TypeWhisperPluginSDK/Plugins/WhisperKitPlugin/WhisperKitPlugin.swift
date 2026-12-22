@@ -1,4 +1,5 @@
 import Combine
+import CoreML
 import Foundation
 import os
 import SwiftUI
@@ -21,7 +22,7 @@ enum WhisperKitNetworkAccessPolicy {
 // MARK: - Plugin Entry Point
 
 @objc(WhisperKitPlugin)
-final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin, TranscriptionModelCatalogProviding, DictionaryTermsCapabilityProviding, DictionaryTermsBudgetProviding, PluginSettingsActivityReporting, PluginDownloadedModelManaging, HostModelLifecyclePolicyAwarePlugin, PassiveModelRestoreProviding, TransientModelSelectionProviding, @unchecked Sendable {
+final class WhisperKitPlugin: NSObject, DictionaryTermHintSourceProgressTranscriptionEnginePlugin, TranscriptionModelCatalogProviding, DictionaryTermsCapabilityProviding, DictionaryTermsBudgetProviding, PluginSettingsActivityReporting, PluginDownloadedModelManaging, HostModelLifecyclePolicyAwarePlugin, PassiveModelRestoreProviding, TransientModelSelectionProviding, PluginCustomModelImportFolderInspecting, @unchecked Sendable {
     static let pluginId = "com.typewhisper.whisperkit"
     static let pluginName = "WhisperKit"
     private static let maxConditioningPromptChars = 500
@@ -32,6 +33,9 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
     fileprivate var host: HostServices?
     fileprivate var whisperKit: WhisperKit?
     fileprivate var loadedModelId: String?
+    /// The model whose failed load cleared the saved model to restore, until something else
+    /// changes that marker. Lets a failed import tell its own clearing from an explicit unload.
+    private var loadedMarkerClearedByFailedLoad: String?
     fileprivate var loadingModelId: String?
     fileprivate var _selectedModelId: String?
     fileprivate var _hfToken: String?
@@ -48,6 +52,8 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
 
     private let passiveRestoreController = PluginPassiveModelRestoreController()
     private let modelLoadGate = PluginLocalInferenceGate()
+    /// Replaced in tests, which have no real model to load.
+    var makeWhisperKit: (sending WhisperKitConfig) async throws -> WhisperKit = { try await WhisperKit($0) }
     /// A model the host uses in place of the user's selection, which is never saved.
     /// `_selectedModelId` follows it while it lasts.
     let transientSelection = PluginTransientModelSelection()
@@ -73,6 +79,9 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
                 _selectedModelId = persistedLoadedModel
                 host.setUserDefault(persistedLoadedModel, forKey: "selectedModel")
             }
+        }
+        if let store = customModelStore {
+            Task.detached(priority: .utility) { try? store.recoverAbandonedImports() }
         }
         if shouldRestoreLoadedModelsPassively {
             requestPassiveModelRestore()
@@ -140,13 +149,16 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
         }
     }
 
-    private func autoUnloadIfIdle() {
+    /// Unloads the model unless a transcription or load is using it. A use that starts meanwhile
+    /// waits until the unload finished. Returns false when the model is in use.
+    @discardableResult
+    private func unloadModelIfIdle() -> Bool {
         let claimedUnload = modelUseCondition.withLock {
             guard activeModelUseCount == 0, !isAutoUnloading else { return false }
             isAutoUnloading = true
             return true
         }
-        guard claimedUnload else { return }
+        guard claimedUnload else { return false }
 
         unloadModel(clearPersistence: false)
 
@@ -154,6 +166,7 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
         isAutoUnloading = false
         modelUseCondition.broadcast()
         modelUseCondition.unlock()
+        return true
     }
 
     private func isCurrentModelLoad(_ generation: Int) -> Bool {
@@ -215,13 +228,13 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
 
     var transcriptionModels: [PluginModelInfo] {
         guard let loadedModelId else { return [] }
-        return Self.availableModels
+        return modelDefinitions
             .filter { $0.id == loadedModelId }
             .map { PluginModelInfo(id: $0.id, displayName: $0.displayName, sizeDescription: $0.sizeDescription, languageCount: 99) }
     }
 
     var availableModels: [PluginModelInfo] {
-        Self.availableModels.map { def in
+        modelDefinitions.map { def in
             PluginModelInfo(
                 id: def.id,
                 displayName: def.displayName,
@@ -234,7 +247,7 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
     }
 
     var downloadedModels: [PluginModelInfo] {
-        Self.availableModels
+        modelDefinitions
             .filter { isModelDownloaded($0) }
             .map { def in
                 PluginModelInfo(
@@ -249,7 +262,8 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
     }
 
     func deleteDownloadedModel(_ modelId: String) async throws {
-        guard let modelDef = Self.availableModels.first(where: { $0.id == modelId }) else { return }
+        guard let modelDef = modelDefinition(for: modelId) else { return }
+        guard modelDef.importedModel == nil || !isImportingModel else { throw PluginModelImportError.busy }
 
         if loadedModelId == modelId {
             unloadModel(clearPersistence: true)
@@ -272,7 +286,7 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
     var selectedModelId: String? { transientSelection.modelId ?? _selectedModelId }
 
     func selectModel(_ modelId: String) {
-        guard Self.availableModels.contains(where: { $0.id == modelId }) else { return }
+        guard modelDefinition(for: modelId) != nil else { return }
         if transientSelection.modelId != nil {
             // Saved as the user's choice; the transient model stays in use until it ends.
             host?.setUserDefault(modelId, forKey: "selectedModel")
@@ -303,7 +317,7 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
     var transientModelId: String? { transientSelection.modelId }
 
     func beginTransientModelSelection(_ modelId: String) {
-        guard host != nil, let modelDef = Self.availableModels.first(where: { $0.id == modelId }) else { return }
+        guard host != nil, let modelDef = modelDefinition(for: modelId) else { return }
         guard transientSelection.begin(modelDef.id) else { return }
         _selectedModelId = modelDef.id
         if let current = loadedModelId ?? loadingModelId, current != modelDef.id {
@@ -360,6 +374,22 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
         translate: Bool,
         prompt: String?
     ) async throws -> PluginTranscriptionResult {
+        try await transcribe(
+            audio: audio,
+            language: language,
+            translate: translate,
+            prompt: prompt,
+            dictionaryTermHints: []
+        )
+    }
+
+    func transcribe(
+        audio: AudioData,
+        language: String?,
+        translate: Bool,
+        prompt: String?,
+        dictionaryTermHints: [PluginDictionaryTermHint]
+    ) async throws -> PluginTranscriptionResult {
         beginModelUse()
         defer { endModelUse() }
 
@@ -367,18 +397,12 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
             throw PluginTranscriptionError.notConfigured
         }
 
-        var options = Self.decodingOptions(language: language, translate: translate)
-        let effectivePrompt = Self.conditioningPrompt(from: prompt)
-        if let tokenizer = whisperKit.tokenizer,
-           let promptTokens = Self.promptTokens(from: effectivePrompt, tokenizer: tokenizer) {
-            options.promptTokens = promptTokens
-            options.usePrefillPrompt = true
-        }
-
-        return try await Self.transcribeAudio(
+        return try await Self.transcribe(
             with: whisperKit,
             samples: audio.samples,
-            options: options
+            options: Self.decodingOptions(language: language, translate: translate),
+            prompt: prompt,
+            dictionaryTermHints: dictionaryTermHints
         )
     }
 
@@ -394,6 +418,26 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
             language: language,
             translate: translate,
             prompt: prompt,
+            dictionaryTermHints: [],
+            onProgress: onProgress,
+            onSourceProgress: { _ in true }
+        )
+    }
+
+    func transcribe(
+        audio: AudioData,
+        language: String?,
+        translate: Bool,
+        prompt: String?,
+        dictionaryTermHints: [PluginDictionaryTermHint],
+        onProgress: @Sendable @escaping (String) -> Bool
+    ) async throws -> PluginTranscriptionResult {
+        try await transcribe(
+            audio: audio,
+            language: language,
+            translate: translate,
+            prompt: prompt,
+            dictionaryTermHints: dictionaryTermHints,
             onProgress: onProgress,
             onSourceProgress: { _ in true }
         )
@@ -407,19 +451,31 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
         onProgress: @Sendable @escaping (String) -> Bool,
         onSourceProgress: @Sendable @escaping (PluginTranscriptionSourceProgress) -> Bool
     ) async throws -> PluginTranscriptionResult {
+        try await transcribe(
+            audio: audio,
+            language: language,
+            translate: translate,
+            prompt: prompt,
+            dictionaryTermHints: [],
+            onProgress: onProgress,
+            onSourceProgress: onSourceProgress
+        )
+    }
+
+    func transcribe(
+        audio: AudioData,
+        language: String?,
+        translate: Bool,
+        prompt: String?,
+        dictionaryTermHints: [PluginDictionaryTermHint],
+        onProgress: @Sendable @escaping (String) -> Bool,
+        onSourceProgress: @Sendable @escaping (PluginTranscriptionSourceProgress) -> Bool
+    ) async throws -> PluginTranscriptionResult {
         beginModelUse()
         defer { endModelUse() }
 
         guard let whisperKit else {
             throw PluginTranscriptionError.notConfigured
-        }
-
-        var options = Self.decodingOptions(language: language, translate: translate)
-        let effectivePrompt = Self.conditioningPrompt(from: prompt)
-        if let tokenizer = whisperKit.tokenizer,
-           let promptTokens = Self.promptTokens(from: effectivePrompt, tokenizer: tokenizer) {
-            options.promptTokens = promptTokens
-            options.usePrefillPrompt = true
         }
 
         whisperKit.segmentDiscoveryCallback = Self.makeSourceProgressCallback(
@@ -428,19 +484,108 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
         )
         defer { whisperKit.segmentDiscoveryCallback = nil }
 
-        return try await Self.transcribeAudio(
+        return try await Self.transcribe(
             with: whisperKit,
             samples: audio.samples,
-            options: options,
-            callback: { progress in
-                let sanitizedText = Self.sanitizedStreamingText(
-                    progress.text,
-                    conditioningPrompt: effectivePrompt
-                )
-                let shouldContinue = onProgress(sanitizedText)
-                return shouldContinue ? nil : false
-            }
+            options: Self.decodingOptions(language: language, translate: translate),
+            prompt: prompt,
+            dictionaryTermHints: dictionaryTermHints,
+            onProgress: onProgress
         )
+    }
+
+    /// Transcribes `samples`, conditioned on `prompt`.
+    ///
+    /// WhisperKit feeds a prompt through the decoder one token at a time before every
+    /// window, which takes about as long as writing as many tokens. 30 dictionary terms made
+    /// each dictation about 4 s slower on an M5 Pro and about 10 s on an M1 (#2230). Audio
+    /// that fits one window is therefore transcribed without the terms first. Only when its
+    /// words come close to some terms is it transcribed again, conditioned on those terms
+    /// alone. Longer audio keeps one pass with every term that fits.
+    static func transcribe(
+        with whisperKit: WhisperKit,
+        samples: [Float],
+        options: DecodingOptions,
+        prompt: String?,
+        dictionaryTermHints: [PluginDictionaryTermHint] = [],
+        onProgress: (@Sendable (String) -> Bool)? = nil
+    ) async throws -> PluginTranscriptionResult {
+        guard let tokenizer = whisperKit.tokenizer else {
+            return try await transcribeAudio(
+                with: whisperKit,
+                samples: samples,
+                options: options,
+                callback: progressCallback(onProgress, conditioningPrompt: nil)
+            )
+        }
+
+        let windowSamples = whisperKit.featureExtractor.windowSamples ?? 30 * WhisperKit.sampleRate
+        if samples.count <= windowSamples,
+           let terms = dictionaryTerms(fromPrompt: prompt, hints: dictionaryTermHints) {
+            let first = try await transcribeAudio(
+                with: whisperKit,
+                samples: samples,
+                options: options,
+                callback: progressCallback(onProgress, conditioningPrompt: nil)
+            )
+            let selectedTerms = WhisperKitTermSelection.termsToCondition(terms, transcript: first.text)
+            guard let conditioning = termConditioning(selectedTerms, tokenizer: tokenizer) else {
+                return first
+            }
+            transcriptionLogger.info(
+                "Transcribing again with the dictionary terms the first pass came close to [selected=\(selectedTerms.count, privacy: .public), terms=\(terms.count, privacy: .public)]"
+            )
+            // The first pass already heard words, so the retry skips WhisperKit's guess from
+            // its first token that a window holds no speech. On borderline audio that guess
+            // otherwise sends the retry through every temperature fallback to an empty window.
+            var retryOptions = conditioning.applied(to: options)
+            retryOptions.firstTokenLogProbThreshold = nil
+            // The second pass starts from nothing, so the preview keeps the first pass's text.
+            let firstText = first.text
+            let second: PluginTranscriptionResult
+            do {
+                second = try await transcribeAudio(
+                    with: whisperKit,
+                    samples: samples,
+                    options: retryOptions,
+                    callback: onProgress.map { onProgress -> @Sendable (TranscriptionProgress) -> Bool? in
+                        { _ in onProgress(firstText) ? nil : false }
+                    }
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // The first pass already has a transcript, so a failed retry must not lose it.
+                try Task.checkCancellation()
+                transcriptionLogger.error(
+                    "Transcribing again with dictionary terms failed, keeping the first pass [error=\(error.localizedDescription, privacy: .public)]"
+                )
+                return first
+            }
+            // A window can still end before its first word. The first pass heard more.
+            return second.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? first : second
+        }
+
+        let conditioning = conditioning(for: prompt, hints: dictionaryTermHints, tokenizer: tokenizer)
+        return try await transcribeAudio(
+            with: whisperKit,
+            samples: samples,
+            options: conditioning?.applied(to: options) ?? options,
+            callback: progressCallback(onProgress, conditioningPrompt: conditioning?.text)
+        )
+    }
+
+    private static func progressCallback(
+        _ onProgress: (@Sendable (String) -> Bool)?,
+        conditioningPrompt: String?
+    ) -> (@Sendable (TranscriptionProgress) -> Bool?)? {
+        guard let onProgress else { return nil }
+        return { progress in
+            let shouldContinue = onProgress(
+                sanitizedStreamingText(progress.text, conditioningPrompt: conditioningPrompt)
+            )
+            return shouldContinue ? nil : false
+        }
     }
 
     static func transcribeAudio(
@@ -625,26 +770,96 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
         return encoded.isEmpty ? nil : encoded
     }
 
-    static func conditioningPrompt(from prompt: String?) -> String? {
+    /// A prompt for WhisperKit and its tokens.
+    struct Conditioning: Equatable {
+        let text: String
+        let tokens: [Int]
+
+        func applied(to options: DecodingOptions) -> DecodingOptions {
+            var options = options
+            options.promptTokens = tokens
+            options.usePrefillPrompt = true
+            return options
+        }
+    }
+
+    /// The most prompt tokens WhisperKit keeps. It drops the ones before them, which cut
+    /// the instruction and the first terms off a long dictionary, sometimes mid-word.
+    static let maxPromptTokens = Constants.maxTokenContext / 2 - 1
+    private static let termPromptPrefix = "The audio may contain these names or technical terms: "
+    private static let termPromptSuffix = "."
+
+    /// The dictionary terms in `prompt`, when it is the host's list of terms. When the
+    /// host's term hints hold the same list, their terms come whole, so a term with a comma
+    /// such as "Smith, Jones & Co" stays one term.
+    static func dictionaryTerms(fromPrompt prompt: String?, hints: [PluginDictionaryTermHint] = []) -> [String]? {
         guard let prompt = clampedPrompt(prompt, maxLength: maxConditioningPromptChars) else { return nil }
+        let terms = PluginDictionaryTerms.terms(fromPrompt: prompt)
+        guard !terms.isEmpty else { return nil }
+        let hintTerms = PluginDictionaryTerms.normalizedTermHints(from: hints).map(\.text)
+        if !hintTerms.isEmpty,
+           PluginDictionaryTerms.terms(fromPrompt: hintTerms.joined(separator: ", ")) == terms {
+            return hintTerms
+        }
+        guard looksLikePlainTermList(prompt, terms: terms) else { return nil }
+        return terms
+    }
 
-        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedPrompt.isEmpty else { return nil }
+    /// The prompt WhisperKit gets for `prompt`: a list of terms as `termConditioning`
+    /// makes it, any other prompt as it is.
+    static func conditioning(
+        for prompt: String?,
+        hints: [PluginDictionaryTermHint] = [],
+        tokenizer: WhisperTokenizer
+    ) -> Conditioning? {
+        if let terms = dictionaryTerms(fromPrompt: prompt, hints: hints) {
+            return termConditioning(terms, tokenizer: tokenizer)
+        }
+        guard let text = conditioningPrompt(from: prompt),
+              let tokens = promptTokens(from: text, tokenizer: tokenizer) else { return nil }
+        return Conditioning(text: text, tokens: tokens)
+    }
 
+    /// The prompt for `terms`, with as many of them, in their order, as fit the tokens
+    /// WhisperKit keeps.
+    static func termConditioning(_ terms: [String], tokenizer: WhisperTokenizer) -> Conditioning? {
+        let terms = PluginDictionaryTerms.normalizedTerms(from: terms)
+        // As many terms as fit the characters, then fewer until the tokens fit too.
+        let availableTermChars = max(0, maxConditioningPromptChars - termPromptPrefix.count - termPromptSuffix.count)
+        var count = 0
+        var termChars = 0
+        for term in terms {
+            let nextTermChars = termChars + (count == 0 ? 0 : 2) + term.count
+            guard nextTermChars <= availableTermChars else { break }
+            termChars = nextTermChars
+            count += 1
+        }
+        while count > 0 {
+            let text = termPromptPrefix + terms.prefix(count).joined(separator: ", ") + termPromptSuffix
+            if let tokens = promptTokens(from: text, tokenizer: tokenizer), tokens.count <= maxPromptTokens {
+                return Conditioning(text: text, tokens: tokens)
+            }
+            count -= 1
+        }
+        return nil
+    }
+
+    static func conditioningPrompt(from prompt: String?) -> String? {
         // WhisperKit reacts badly to a bare comma-separated term list as decoder prompt.
         // Convert the legacy transport format into a softer natural-language context line.
-        let terms = PluginDictionaryTerms.terms(fromPrompt: trimmedPrompt)
-        if !terms.isEmpty && Self.looksLikePlainTermList(trimmedPrompt, terms: terms) {
-            let prefix = "The audio may contain these names or technical terms: "
-            let suffix = "."
-            let availableTermChars = max(0, maxConditioningPromptChars - prefix.count - suffix.count)
-            guard let termPrompt = PluginDictionaryTerms.prompt(from: terms, maxLength: availableTermChars) else {
-                return nil
-            }
-            return prefix + termPrompt + suffix
+        if let terms = dictionaryTerms(fromPrompt: prompt) {
+            return termPrompt(terms)
         }
+        return clampedPrompt(prompt, maxLength: maxConditioningPromptChars)
+    }
 
-        return trimmedPrompt
+    /// The instruction with as many of `terms` as fit `maxConditioningPromptChars`.
+    private static func termPrompt(_ terms: [String]) -> String? {
+        let availableTermChars = max(0, maxConditioningPromptChars - termPromptPrefix.count - termPromptSuffix.count)
+        guard let termList = PluginDictionaryTerms.prompt(from: terms, maxLength: availableTermChars) else {
+            return nil
+        }
+        return termPromptPrefix + termList + termPromptSuffix
     }
 
     static func sanitizedStreamingText(_ text: String, conditioningPrompt: String?) -> String {
@@ -684,6 +899,280 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
         }
     }
 
+    // MARK: - Imported Models
+
+    /// Imported files are owned by this plugin, separate from the models downloaded from argmaxinc.
+    var customModelStore: PluginCustomModelStore? {
+        host.map { PluginCustomModelStore(directory: $0.pluginDataDirectory.appendingPathComponent("custom-models")) }
+    }
+
+    var importedModels: [WhisperKitImportedModel] {
+        guard let store = customModelStore else { return [] }
+        return store.models().compactMap { model in
+            // Listed even when files went missing, so the copy can still be removed; such a model
+            // counts as not downloaded and does not load.
+            guard model.modelType == WhisperKitModelImport.modelType,
+                  let directory = store.modelDirectory(for: model.id) else { return nil }
+            return WhisperKitImportedModel(model, directory: directory)
+        }
+    }
+
+    /// The built-in models followed by the imported ones.
+    var modelDefinitions: [WhisperModelDef] {
+        Self.availableModels + importedModels.map(WhisperModelDef.init(imported:))
+    }
+
+    func modelDefinition(for modelId: String) -> WhisperModelDef? {
+        if let modelDef = Self.availableModels.first(where: { $0.id == modelId }) { return modelDef }
+        guard modelId.hasPrefix("custom-") else { return nil }
+        return importedModels.first { $0.id == modelId }.map(WhisperModelDef.init(imported:))
+    }
+
+    private(set) var isImportingModel = false
+
+    var supportedImportModelTypes: Set<String> { [WhisperKitModelImport.modelType] }
+
+    var importFolderDescription: String {
+        String(
+            localized: "Choose a folder with a Whisper model converted for WhisperKit: MelSpectrogram, AudioEncoder and TextDecoder as .mlmodelc or .mlpackage, or a folder that holds one such model. TypeWhisper keeps its own copy; your original files are not changed.",
+            bundle: Bundle(for: WhisperKitPlugin.self)
+        )
+    }
+
+    func inspectImportSource(_ source: PluginModelImportSource, token: String?) async throws -> PluginModelImportCandidate {
+        switch source {
+        case .folder(let folder):
+            guard folder.isFileURL else { throw PluginModelImportError.invalidSource }
+            let layout = try WhisperKitModelImport.layout(ofFolder: folder)
+            let modelFolder = layout.folder.isEmpty ? folder : folder.appendingPathComponent(layout.folder)
+            return PluginModelImportCandidate(
+                source: .folder(modelFolder), modelType: WhisperKitModelImport.modelType,
+                displayName: modelFolder.lastPathComponent, revision: nil, files: []
+            )
+        case .huggingFace(let repository):
+            return try await inspectRepository(repository, revision: nil, folder: "", token: token)
+        }
+    }
+
+    func inspectImportFolder(_ link: PluginModelImportFolderLink, token: String?) async throws -> PluginModelImportCandidate {
+        try await inspectRepository(link.repository, revision: link.revision, folder: link.folder, token: token)
+    }
+
+    /// Finds the model at or below `folder` of the repository and lists the files it downloads.
+    private func inspectRepository(
+        _ repository: String,
+        revision: String?,
+        folder: String,
+        token: String?
+    ) async throws -> PluginModelImportCandidate {
+        let token = PluginHuggingFaceTokenHelper.normalizedToken(token) ?? _hfToken
+        let snapshot = if let revision {
+            try await PluginModelImportCandidate.huggingFaceRepositoryFiles(repository, revision: revision, token: token)
+        } else {
+            try await PluginModelImportCandidate.huggingFaceRepositoryFiles(repository, token: token)
+        }
+        let link = PluginModelImportFolderLink(repository: repository, revision: revision ?? "main", folder: folder)
+        let found = try WhisperKitModelImport.layout(ofRepositoryPaths: link.pathsInFolder(snapshot.files)) { name in
+            "https://huggingface.co/\(repository)/tree/\(link.revision)/\(WhisperKitModelImport.joined(folder, name))"
+        }
+        let layout = WhisperKitModelImport.Layout(
+            folder: WhisperKitModelImport.joined(folder, found.folder), entries: found.entries
+        )
+        guard layout.folder.split(separator: "/").count <= WhisperKitModelImport.maxSearchDepth else {
+            throw PluginModelImportError.invalidModel("The model folder is nested too deeply in the repository.")
+        }
+        let repositoryName = repository.split(separator: "/").last.map(String.init) ?? repository
+        return PluginModelImportCandidate(
+            source: .huggingFace(repository), modelType: WhisperKitModelImport.modelType,
+            displayName: WhisperKitModelImport.displayName(folder: layout.folder, fallback: repositoryName),
+            revision: snapshot.revision, files: WhisperKitModelImport.files(snapshot.files, in: layout)
+        )
+    }
+
+    /// Copies the model, compiles it if needed, then loads it as the selected model and transcribes
+    /// a second of silence. A model that fails is removed and the previous model comes back.
+    @MainActor
+    func importModel(_ candidate: PluginModelImportCandidate, token: String?) async throws -> PluginModelInfo {
+        guard !isImportingModel, modelState != .downloading else { throw PluginModelImportError.busy }
+        guard let store = customModelStore else { throw PluginTranscriptionError.notConfigured }
+        let layout: WhisperKitModelImport.Layout
+        switch candidate.source {
+        case .folder(let folder):
+            layout = try WhisperKitModelImport.layout(ofFolder: folder)
+        case .huggingFace:
+            try host?.requireModelDownloadAllowed()
+            // The inspection listed only the files of one model folder.
+            layout = try WhisperKitModelImport.layout(ofRepositoryPaths: candidate.repositoryFiles) { $0 }
+        }
+        isImportingModel = true
+        defer { isImportingModel = false }
+        let token = PluginHuggingFaceTokenHelper.normalizedToken(token) ?? _hfToken
+        // Set by the validation, which runs off this function's isolation.
+        let importedModelId = OSAllocatedUnfairLock<String?>(initialState: nil)
+        // The choice the validation replaced, saved the moment it took the selection.
+        let replacedSelection = OSAllocatedUnfairLock<ImportReplacedSelection?>(initialState: nil)
+        do {
+            let imported = try await store.add(
+                candidate, supportedTypes: supportedImportModelTypes, entries: layout.entries,
+                inFolder: layout.folder, token: token,
+                validation: { [self] model in
+                    guard let directory = store.modelDirectory(for: model.id) else { throw PluginModelImportError.invalidSource }
+                    try await WhisperKitModelImport.prepare(directory: directory)
+                    importedModelId.withLock { $0 = model.id }
+                    try await validateImportedModel(
+                        WhisperKitImportedModel(model, directory: directory), replacedSelection: replacedSelection
+                    )
+                }
+            )
+            host?.notifyCapabilitiesChanged()
+            return PluginModelInfo(
+                id: imported.id, displayName: imported.displayName, sizeDescription: imported.sizeDescription,
+                languageCount: 99, downloaded: true, loaded: loadedModelId == imported.id
+            )
+        } catch {
+            let importedId = importedModelId.withLock { $0 }
+            if let importedId {
+                await unloadModelWhenIdle(importedId)
+            }
+            // Gives back only what still names the rejected import: a newer choice, or a transient
+            // model that took over meanwhile, stays.
+            if let replaced = replacedSelection.withLock({ $0 }), let importedId, let host {
+                var restored = false
+                if _selectedModelId == importedId {
+                    _selectedModelId = replaced.selection
+                    restored = true
+                }
+                if host.userDefault(forKey: "selectedModel") as? String == importedId {
+                    host.setUserDefault(replaced.selectedModelDefault, forKey: "selectedModel")
+                    restored = true
+                }
+                if host.userDefault(forKey: "loadedModel") as? String == importedId {
+                    host.setUserDefault(replaced.loadedModelDefault, forKey: "loadedModel")
+                    restored = true
+                }
+                if restored {
+                    if case .error = modelState { modelState = .notLoaded }
+                    host.notifyCapabilitiesChanged()
+                    // Only a model saved to be loaded comes back: after an explicit unload during
+                    // the import, or with nothing loaded before, the selection stays unloaded.
+                    if host.userDefault(forKey: "loadedModel") != nil {
+                        requestPassiveRestoreOfSelection()
+                    }
+                }
+            }
+            throw error
+        }
+    }
+
+    /// Loads the imported model like a model chosen in the settings and transcribes a second of
+    /// silence, so files that load but do not fit WhisperKit fail the import. While a transient
+    /// model is in use, the import is only checked on its own and the transient model stays.
+    @MainActor
+    private func validateImportedModel(
+        _ model: WhisperKitImportedModel,
+        replacedSelection: OSAllocatedUnfairLock<ImportReplacedSelection?>
+    ) async throws {
+        try Task.checkCancellation()
+        let modelDef = WhisperModelDef(imported: model)
+        guard transientSelection.modelId == nil else {
+            try await validateSeparately(model)
+            return
+        }
+        // Saved now, not when the import started: a model chosen during the download comes back.
+        let replaced = ImportReplacedSelection(
+            selection: _selectedModelId,
+            selectedModelDefault: host?.userDefault(forKey: "selectedModel") as? String,
+            loadedModelDefault: host?.userDefault(forKey: "loadedModel") as? String
+        )
+        // Two large Whisper models do not fit in memory side by side. A model that is transcribing
+        // stays loaded and the import waits for another try.
+        if loadedModelId != nil || loadingModelId != nil {
+            guard unloadModelIfIdle() else { throw PluginModelImportError.busy }
+        }
+        _selectedModelId = model.id
+        replacedSelection.withLock { $0 = replaced }
+        loadedMarkerClearedByFailedLoad = nil
+        await loadModel(modelDef)
+        // When the failed load itself cleared the saved model to restore, the marker is set to the
+        // import's, so the rollback puts back the model saved before. Done before any throw, also
+        // a cancellation; an explicit unload meanwhile stays.
+        if loadedModelId != model.id, loadedMarkerClearedByFailedLoad == model.id,
+           host?.userDefault(forKey: "loadedModel") == nil {
+            host?.setUserDefault(model.id, forKey: "loadedModel")
+        }
+        loadedMarkerClearedByFailedLoad = nil
+        try Task.checkCancellation()
+        guard loadedModelId == model.id, let whisperKit else {
+            if case .error(let message) = modelState {
+                throw PluginModelImportError.invalidModel(message)
+            }
+            throw PluginModelImportError.invalidModel("The model could not be loaded")
+        }
+        beginModelUse()
+        defer { endModelUse() }
+        _ = try await Self.transcribeAudio(
+            with: whisperKit,
+            samples: [Float](repeating: 0, count: 16_000),
+            options: Self.decodingOptions(language: nil, translate: false)
+        )
+    }
+
+    /// Loads the imported model into its own WhisperKit and transcribes a second of silence,
+    /// leaving the loaded model and the selection unchanged.
+    private func validateSeparately(_ model: WhisperKitImportedModel) async throws {
+        let modelDef = WhisperModelDef(imported: model)
+        if !hasLocalTokenizer(for: modelDef, modelFolder: model.directory) {
+            try host?.requireModelDownloadAllowed()
+        }
+        let kit = try await WhisperKit(WhisperKitConfig(
+            downloadBase: downloadBase,
+            modelToken: _hfToken,
+            modelFolder: model.directory.path,
+            audioEncoder: WhisperKitReusingAudioEncoder(),
+            textDecoder: WhisperKitPromptPrefillingDecoder(),
+            verbose: false,
+            logLevel: .error,
+            prewarm: false,
+            load: true,
+            download: false
+        ))
+        defer { releaseWhisperKitResources(kit) }
+        try Task.checkCancellation()
+        recordTokenizer(of: kit, for: model)
+        _ = try await Self.transcribeAudio(
+            with: kit,
+            samples: [Float](repeating: 0, count: 16_000),
+            options: Self.decodingOptions(language: nil, translate: false)
+        )
+    }
+
+    /// Unloads a rejected import once nothing uses it: a transcription that started with the
+    /// imported model meanwhile keeps it until that transcription ends.
+    @MainActor
+    private func unloadModelWhenIdle(_ modelId: String) async {
+        while loadedModelId == modelId || loadingModelId == modelId {
+            if unloadModelIfIdle() { return }
+            // Not Task.sleep: a cancelled import must still wait instead of spinning.
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { continuation.resume() }
+            }
+        }
+    }
+
+    /// The model choice an import's validation replaced, given back when the import fails.
+    struct ImportReplacedSelection: Sendable {
+        let selection: String?
+        let selectedModelDefault: String?
+        let loadedModelDefault: String?
+    }
+
+    /// Saves which tokenizer WhisperKit picked, so later loads know whether it is already on disk.
+    private func recordTokenizer(of kit: WhisperKit, for model: WhisperKitImportedModel) {
+        let repository = WhisperKitModelImport.tokenizerRepository(for: kit.modelVariant)
+        guard model.tokenizerRepository != repository else { return }
+        try? WhisperKitModelImport.saveSettings(.init(tokenizerRepository: repository), in: model.directory)
+    }
+
     // MARK: - Model Management
 
     fileprivate var downloadBase: URL {
@@ -704,6 +1193,7 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
     }
 
     private func resolvedModelPath(for modelDef: WhisperModelDef) -> URL {
+        if let importedModel = modelDef.importedModel { return importedModel.directory }
         let fileManager = FileManager.default
         for root in modelStorageRoots {
             let candidate = root.appendingPathComponent(modelDef.id)
@@ -754,11 +1244,20 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
         }
         do {
             // Migrate old models if they exist
-            migrateOldModels(for: modelDef)
+            if modelDef.importedModel == nil { migrateOldModels(for: modelDef) }
             let modelPath = resolvedModelPath(for: modelDef)
 
             let modelFolder: URL
-            if isUsableDownloadedModel(at: modelPath) {
+            if modelDef.importedModel != nil {
+                // Imported files are never downloaded or repaired; only a missing tokenizer is.
+                guard WhisperKitModelImport.isInstalled(at: modelPath) else { throw WhisperKitModelImport.noModel }
+                if !hasLocalTokenizer(for: modelDef, modelFolder: modelPath) {
+                    try host?.requireModelDownloadAllowed()
+                }
+                modelState = .loading(phase: "loading")
+                downloadProgress = 0.80
+                modelFolder = modelPath
+            } else if isUsableDownloadedModel(at: modelPath) {
                 // WhisperKit fetches a missing tokenizer from the Hub while loading the model.
                 if !hasLocalTokenizer(for: modelDef, modelFolder: modelPath) {
                     try host?.requireModelDownloadAllowed()
@@ -804,7 +1303,7 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
             }
             guard isCurrentModelLoad(loadGeneration) else { return }
             // While downloads are refused, load the files as they are, as a passive restore does.
-            if allowDownloads, host?.modelDownloadRefusal == nil {
+            if allowDownloads, host?.modelDownloadRefusal == nil, modelDef.importedModel == nil {
                 repairSpaceReservation = try await repairDownloadedModelIfNeeded(at: modelFolder, variant: modelDef.id)
             }
             guard isCurrentModelLoad(loadGeneration) else { return }
@@ -818,6 +1317,8 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
                 downloadBase: downloadBase,
                 modelToken: _hfToken,
                 modelFolder: modelFolder.path,
+                audioEncoder: WhisperKitReusingAudioEncoder(),
+                textDecoder: WhisperKitPromptPrefillingDecoder(),
                 verbose: false,
                 logLevel: .error,
                 prewarm: false,
@@ -825,7 +1326,7 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
                 download: false
             )
 
-            let kit = try await WhisperKit(config)
+            let kit = try await makeWhisperKit(config)
             guard isCurrentModelLoad(loadGeneration) else {
                 releaseWhisperKitResources(kit)
                 return
@@ -850,16 +1351,16 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
                 }
             }
 
+            // Without `prewarmModels()` afterwards: it loads every model a second time and leaves
+            // the kit marked as not loaded, so the first transcription would load them once more.
             try await kit.loadModels()
             guard isCurrentModelLoad(loadGeneration) else {
                 releaseWhisperKitResources(kit)
                 return
             }
-            downloadProgress = 0.90
-            try await kit.prewarmModels()
-            guard isCurrentModelLoad(loadGeneration) else {
-                releaseWhisperKitResources(kit)
-                return
+
+            if let importedModel = modelDef.importedModel {
+                recordTokenizer(of: kit, for: importedModel)
             }
 
             var isTransient = false
@@ -885,6 +1386,7 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
             if !isTransient {
                 host?.setUserDefault(modelDef.id, forKey: "selectedModel")
                 host?.setUserDefault(modelDef.id, forKey: "loadedModel")
+                loadedMarkerClearedByFailedLoad = nil
             }
             host?.notifyCapabilitiesChanged()
         } catch {
@@ -901,17 +1403,18 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
             modelState = .error(error.localizedDescription)
             if transientSelection.modelId == nil {
                 host?.setUserDefault(nil, forKey: "loadedModel")
+                loadedMarkerClearedByFailedLoad = modelDef.id
             }
             host?.notifyCapabilitiesChanged()
         }
     }
 
-    @objc func triggerAutoUnload() { autoUnloadIfIdle() }
+    @objc func triggerAutoUnload() { unloadModelIfIdle() }
     @objc func triggerRestoreModel() { Task { await restoreLoadedModel(allowDownloads: true) } }
     @objc(triggerRestoreModelForModel:)
     func triggerRestoreModel(forModel modelId: NSString?) {
         guard let preferredModelId = modelId.map(String.init),
-              Self.availableModels.contains(where: { $0.id == preferredModelId }) else {
+              modelDefinition(for: preferredModelId) != nil else {
             return
         }
         let revision = transientSelection.revision
@@ -943,6 +1446,7 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
         // The saved model to restore is the user's, not the transient one in use.
         if clearPersistence, transientSelection.modelId == nil {
             host?.setUserDefault(nil, forKey: "loadedModel")
+            loadedMarkerClearedByFailedLoad = nil
         }
         host?.notifyCapabilitiesChanged()
     }
@@ -956,6 +1460,10 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
         loadingModelId
     }
 
+    var loadedModelIdForTesting: String? {
+        loadedModelId
+    }
+
     var activeModelUseCountForTesting: Int {
         modelUseCondition.withLock { activeModelUseCount }
     }
@@ -966,6 +1474,11 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
 
     func endModelUseForTesting() {
         endModelUse()
+    }
+
+    @MainActor
+    func unloadModelWhenIdleForTesting(_ modelId: String) async {
+        await unloadModelWhenIdle(modelId)
     }
 
     func setModelStateForTesting(_ state: WhisperModelState, loadedModelId: String? = nil) {
@@ -1005,6 +1518,10 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
     #endif
 
     fileprivate func deleteModelFiles(_ modelDef: WhisperModelDef) throws {
+        if let importedModel = modelDef.importedModel {
+            try customModelStore?.remove(importedModel.id)
+            return
+        }
         let modelPath = resolvedModelPath(for: modelDef)
         if FileManager.default.fileExists(atPath: modelPath.path) {
             try FileManager.default.removeItem(at: modelPath)
@@ -1048,14 +1565,14 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
             if let preferredModelId, !preferredModelId.isEmpty, preferredModelId != transientModelId {
                 return nil
             }
-            guard let modelDef = Self.availableModels.first(where: { $0.id == transientModelId }),
+            guard let modelDef = modelDefinition(for: transientModelId),
                   allowDownloads || isModelDownloaded(modelDef) else {
                 return nil
             }
             return modelDef
         }
         if let preferredModelId, !preferredModelId.isEmpty {
-            guard let modelDef = Self.availableModels.first(where: { $0.id == preferredModelId }),
+            guard let modelDef = modelDefinition(for: preferredModelId),
                   allowDownloads || isModelDownloaded(modelDef) else {
                 return nil
             }
@@ -1070,7 +1587,7 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
             guard let modelId = candidateId?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !modelId.isEmpty,
                   seen.insert(modelId).inserted,
-                  let modelDef = Self.availableModels.first(where: { $0.id == modelId }),
+                  let modelDef = modelDefinition(for: modelId),
                   allowDownloads || isModelDownloaded(modelDef) else {
                 continue
             }
@@ -1085,13 +1602,16 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
         previousLoadedModelId: String?
     ) -> Bool {
         guard previousLoadedModelId != modelId else { return false }
-        guard let modelDef = Self.availableModels.first(where: { $0.id == modelId }) else {
+        guard let modelDef = modelDefinition(for: modelId) else {
             return false
         }
         return isModelDownloaded(modelDef)
     }
 
     fileprivate func isModelDownloaded(_ modelDef: WhisperModelDef) -> Bool {
+        if let importedModel = modelDef.importedModel {
+            return WhisperKitModelImport.isInstalled(at: importedModel.directory)
+        }
         let modelPath = resolvedModelPath(for: modelDef)
         return isUsableDownloadedModel(at: modelPath)
     }
@@ -1135,6 +1655,11 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
 
     /// Searches the folders WhisperKit checks before it downloads a tokenizer.
     private func hasLocalTokenizer(for modelDef: WhisperModelDef, modelFolder: URL) -> Bool {
+        if let importedModel = modelDef.importedModel {
+            // The tokenizer WhisperKit picks is recorded after the first load or read from the model.
+            if WhisperKitModelImport.hasTokenizer(at: modelFolder) { return true }
+            guard importedModel.tokenizerRepository != nil else { return false }
+        }
         let repository = modelDef.tokenizerRepository
         return [
             downloadBase.appendingPathComponent("models").appendingPathComponent(repository),
@@ -1429,6 +1954,381 @@ final class WhisperKitPlugin: NSObject, SourceProgressTranscriptionEnginePlugin,
     }()
 }
 
+// MARK: - Dictionary Terms
+
+/// WhisperKit's text decoder, with the conditioning prompt fed in before its decoding loop.
+///
+/// With a prompt, WhisperKit 80d96762 feeds `<|startofprev|>`, the prompt and the
+/// `<|startoftranscript|>`, language and task tokens through its decoding loop and samples
+/// a token after each of them. An end-of-text token sampled there, or a first sample under
+/// the log-probability threshold, ends the window before its first word, so a prompt
+/// sometimes left a dictation empty, a short prompt more often than a long one. This
+/// decoder makes the same predictions for every forced token but the last first, without
+/// sampling, and hands WhisperKit a cache that already holds them. Its loop then starts at
+/// the last forced token, as it does without a prompt, and both checks apply to the first
+/// token it writes. The cache holds what WhisperKit's loop computes for the same window.
+/// WhisperKit fixed both checks in argmax-oss-swift#514; once the package includes it, this
+/// decoder can go.
+final class WhisperKitPromptPrefillingDecoder: TextDecoding, WhisperMLModel, @unchecked Sendable {
+    let base = TextDecoder()
+
+    var model: MLModel? {
+        get { base.model }
+        set { base.model = newValue }
+    }
+
+    func loadModel(at modelPath: URL, computeUnits: MLComputeUnits, prewarmMode: Bool) async throws {
+        try await base.loadModel(at: modelPath, computeUnits: computeUnits, prewarmMode: prewarmMode)
+    }
+
+    func unloadModel() {
+        base.unloadModel()
+    }
+
+    var tokenizer: WhisperTokenizer? {
+        get { base.tokenizer }
+        set { base.tokenizer = newValue }
+    }
+
+    var prefillData: WhisperMLModel? {
+        get { base.prefillData }
+        set { base.prefillData = newValue }
+    }
+
+    var isModelMultilingual: Bool {
+        get { base.isModelMultilingual }
+        set { base.isModelMultilingual = newValue }
+    }
+
+    var logitsFilters: [any LogitsFiltering]? {
+        get { base.logitsFilters }
+        set { base.logitsFilters = newValue }
+    }
+
+    var supportsWordTimestamps: Bool { base.supportsWordTimestamps }
+    var logitsSize: Int? { base.logitsSize }
+    var kvCacheEmbedDim: Int? { base.kvCacheEmbedDim }
+    var kvCacheMaxSequenceLength: Int? { base.kvCacheMaxSequenceLength }
+    var windowSize: Int? { base.windowSize }
+    var embedSize: Int? { base.embedSize }
+
+    func predictLogits(_ inputs: any TextDecoderInputType) async throws -> TextDecoderOutputType? {
+        try await base.predictLogits(inputs)
+    }
+
+    func prepareDecoderInputs(withPrompt initialPrompt: [Int]) throws -> any DecodingInputsType {
+        try base.prepareDecoderInputs(withPrompt: initialPrompt)
+    }
+
+    func prefillDecoderInputs(
+        _ decoderInputs: any DecodingInputsType,
+        withOptions options: DecodingOptions?
+    ) async throws -> any DecodingInputsType {
+        try await base.prefillDecoderInputs(decoderInputs, withOptions: options)
+    }
+
+    func prefillKVCache(withTask task: MLMultiArray, andLanguage language: MLMultiArray) async throws -> DecodingCache? {
+        try await base.prefillKVCache(withTask: task, andLanguage: language)
+    }
+
+    func detectLanguage(
+        from encoderOutput: any AudioEncoderOutputType,
+        using decoderInputs: any DecodingInputsType,
+        sampler tokenSampler: TokenSampling,
+        options: DecodingOptions,
+        temperature: FloatType
+    ) async throws -> DecodingResult {
+        try await base.detectLanguage(
+            from: encoderOutput,
+            using: decoderInputs,
+            sampler: tokenSampler,
+            options: options,
+            temperature: temperature
+        )
+    }
+
+    func decodeText(
+        from encoderOutput: any AudioEncoderOutputType,
+        using decoderInputs: any DecodingInputsType,
+        sampler tokenSampler: TokenSampling,
+        options decoderOptions: DecodingOptions,
+        callback: ((TranscriptionProgress) -> Bool?)?
+    ) async throws -> DecodingResult {
+        if let inputs = decoderInputs as? DecodingInputs,
+           inputs.cacheLength[0].intValue == 0,
+           let encoderOutput = encoderOutput as? MLMultiArray,
+           let tokens = Self.tokensToPrefill(of: inputs.initialPrompt, tokenizer: tokenizer) {
+            try await prefill(tokens, into: inputs, encoderOutput: encoderOutput)
+        }
+        return try await base.decodeText(
+            from: encoderOutput,
+            using: decoderInputs,
+            sampler: tokenSampler,
+            options: decoderOptions,
+            callback: callback
+        )
+    }
+
+    /// Every token WhisperKit forces before a window with a prompt but the last one:
+    /// `<|startofprev|>`, the prompt, `<|startoftranscript|>`, language and task.
+    static func tokensToPrefill(of initialPrompt: [Int], tokenizer: WhisperTokenizer?) -> [Int]? {
+        guard let tokenizer,
+              initialPrompt.first == tokenizer.specialTokens.startOfPreviousToken,
+              initialPrompt.count > 2 else {
+            return nil
+        }
+        return Array(initialPrompt.dropLast())
+    }
+
+    /// Writes the cache for `tokens` as WhisperKit's loop does for tokens it forces.
+    private func prefill(_ tokens: [Int], into inputs: DecodingInputs, encoderOutput: MLMultiArray) async throws {
+        for (index, token) in tokens.enumerated() {
+            try Task.checkCancellation()
+            inputs.inputIds[0] = NSNumber(value: token)
+            inputs.cacheLength[0] = NSNumber(value: index)
+            let output = try await base.predictLogits(
+                TextDecoderMLMultiArrayInputType(
+                    inputIds: inputs.inputIds,
+                    cacheLength: inputs.cacheLength,
+                    keyCache: inputs.keyCache,
+                    valueCache: inputs.valueCache,
+                    kvCacheUpdateMask: inputs.kvCacheUpdateMask,
+                    encoderOutputEmbeds: encoderOutput,
+                    decoderKeyPaddingMask: inputs.decoderKeyPaddingMask
+                )
+            ) as? TextDecoderMLMultiArrayOutputType
+            guard let keySlice = output?.cache?.keyCache, let valueSlice = output?.cache?.valueCache else {
+                throw WhisperError.decodingLogitsFailed("Unable to feed the prompt to the decoder")
+            }
+            TextDecoder.updateKVCache(
+                keyTensor: inputs.keyCache,
+                keySlice: keySlice,
+                valueTensor: inputs.valueCache,
+                valueSlice: valueSlice,
+                insertAtIndex: index
+            )
+            inputs.decoderKeyPaddingMask[index + 1] = 0
+            inputs.kvCacheUpdateMask[index] = 0
+            inputs.kvCacheUpdateMask[index + 1] = 1
+            if let alignmentSlice = output?.cache?.alignmentWeights {
+                TextDecoder.updateAlignmentWeights(
+                    alignmentTensor: inputs.alignmentWeights,
+                    alignmentSlice: alignmentSlice,
+                    insertAtIndex: index
+                )
+            }
+        }
+        inputs.cacheLength[0] = NSNumber(value: tokens.count)
+    }
+}
+
+/// WhisperKit's audio encoder, which hands back its last output when the same features
+/// come in again.
+///
+/// A dictation transcribed again with its dictionary terms has the same audio, so the
+/// second pass skips the encoder, which takes over a second on an M1. Only the last
+/// output is kept, and only for features that match it byte for byte.
+final class WhisperKitReusingAudioEncoder: AudioEncoding, WhisperMLModel, @unchecked Sendable {
+    private let base: any AudioEncoding & WhisperMLModel
+    private let lock = NSLock()
+    private var lastFeatures: Data?
+    private var lastOutput: (any AudioEncoderOutputType)?
+
+    init(base: any AudioEncoding & WhisperMLModel = AudioEncoder()) {
+        self.base = base
+    }
+
+    var model: MLModel? {
+        get { base.model }
+        set {
+            forgetLastOutput()
+            base.model = newValue
+        }
+    }
+
+    var embedSize: Int? { base.embedSize }
+
+    func loadModel(at modelPath: URL, computeUnits: MLComputeUnits, prewarmMode: Bool) async throws {
+        forgetLastOutput()
+        try await base.loadModel(at: modelPath, computeUnits: computeUnits, prewarmMode: prewarmMode)
+    }
+
+    func unloadModel() {
+        forgetLastOutput()
+        base.unloadModel()
+    }
+
+    func encodeFeatures(_ features: any FeatureExtractorOutputType) async throws -> (any AudioEncoderOutputType)? {
+        guard let array = features as? MLMultiArray else {
+            return try await base.encodeFeatures(features)
+        }
+        let key = array.withUnsafeBytes { Data($0) }
+        if let output = lock.withLock({ lastFeatures == key ? lastOutput : nil }) {
+            return output
+        }
+        let output = try await base.encodeFeatures(features)
+        lock.withLock {
+            lastFeatures = output == nil ? nil : key
+            lastOutput = output
+        }
+        return output
+    }
+
+    private func forgetLastOutput() {
+        lock.withLock {
+            lastFeatures = nil
+            lastOutput = nil
+        }
+    }
+}
+
+/// Picks the dictionary terms that a transcript made without them comes close to.
+///
+/// A run of up to two words more than the term has is compared with it by spelling and
+/// by a rough sound key, ignoring case, accents, spaces and punctuation. "opp en sense"
+/// comes close to "OPNsense", "Veiergard" to "WireGuard". Words are found as the system
+/// segments text, so Chinese and Japanese without spaces split into words too.
+enum WhisperKitTermSelection {
+    /// Terms with at most this many letters and digits need a run that spells them.
+    static let shortTermLength = 4
+    /// The least similarity, from 0 to 1, of a run to a longer term.
+    static let minimumSimilarity = 0.7
+    /// How much less a sound-key similarity counts than a spelling one.
+    static let soundKeyPenalty = 0.15
+
+    /// The terms to transcribe again with: those some run of words in `transcript` comes
+    /// close to, in their order. None when the transcript already writes all of them.
+    static func termsToCondition(_ terms: [String], transcript: String) -> [String] {
+        let words = wordRanges(in: transcript)
+        let wordKeys = words.map { Array(key(String(transcript[$0]))) }.filter { !$0.isEmpty }
+        let selected = terms.filter { isClose($0, to: wordKeys) }
+        guard selected.contains(where: { !writes($0, in: transcript, words: words) }) else { return [] }
+        return selected
+    }
+
+    /// Whether `transcript` has `term` as it is spelled, as whole words: "Xcodebuild"
+    /// does not write "Xcode".
+    static func writes(_ term: String, in transcript: String, words: [Range<String.Index>]) -> Bool {
+        guard !term.isEmpty else { return false }
+        let wordStarts = Set(words.map(\.lowerBound))
+        let wordEnds = Set(words.map(\.upperBound))
+        var searchRange = transcript.startIndex..<transcript.endIndex
+        while let found = transcript.range(of: term, options: .literal, range: searchRange) {
+            let startsWord = found.lowerBound == transcript.startIndex
+                || wordStarts.contains(found.lowerBound)
+                || !isWordCharacter(transcript[transcript.index(before: found.lowerBound)])
+                || !isWordCharacter(transcript[found.lowerBound])
+            let endsWord = found.upperBound == transcript.endIndex
+                || wordEnds.contains(found.upperBound)
+                || !isWordCharacter(transcript[found.upperBound])
+                || !isWordCharacter(transcript[transcript.index(before: found.upperBound)])
+            if startsWord && endsWord { return true }
+            searchRange = transcript.index(after: found.lowerBound)..<transcript.endIndex
+        }
+        return false
+    }
+
+    private static func isWordCharacter(_ character: Character) -> Bool {
+        character.isLetter || character.isNumber
+    }
+
+    static func isClose(_ term: String, to words: [[Character]]) -> Bool {
+        let termKey = Array(key(term))
+        guard !termKey.isEmpty, !words.isEmpty else { return false }
+        let termSoundKey = soundKey(termKey)
+        // A short term may come as its letters one by one: "N A S A".
+        let longestRunForTerm = termKey.count <= shortTermLength
+            ? max(termKey.count, keys(of: term).count + 2)
+            : max(1, keys(of: term).count) + 2
+        let longestRun = min(words.count, longestRunForTerm)
+        for length in 1...longestRun {
+            for start in 0...(words.count - length) {
+                let run = Array(words[start..<(start + length)].joined())
+                if termKey.count <= shortTermLength {
+                    if run == termKey { return true }
+                    continue
+                }
+                guard min(run.count, termKey.count) * 3 >= max(run.count, termKey.count) * 2 else { continue }
+                if similarity(run, termKey) >= minimumSimilarity { return true }
+                let runSoundKey = soundKey(run)
+                if min(runSoundKey.count, termSoundKey.count) >= 3,
+                   similarity(runSoundKey, termSoundKey) - soundKeyPenalty >= minimumSimilarity {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Lowercase letters and digits without accents.
+    static func key(_ text: String) -> String {
+        String(
+            text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: nil)
+                .unicodeScalars
+                .filter { CharacterSet.alphanumerics.contains($0) }
+                .map(Character.init)
+        )
+    }
+
+    static func keys(of text: String) -> [[Character]] {
+        wordRanges(in: text)
+            .map { Array(key(String(text[$0]))) }
+            .filter { !$0.isEmpty }
+    }
+
+    static func wordRanges(in text: String) -> [Range<String.Index>] {
+        var ranges: [Range<String.Index>] = []
+        text.enumerateSubstrings(in: text.startIndex..<text.endIndex, options: [.byWords, .substringNotRequired]) { _, range, _, _ in
+            ranges.append(range)
+        }
+        return ranges
+    }
+
+    /// The consonants after the first letter, with letters that sound alike merged.
+    static func soundKey(_ key: [Character]) -> [Character] {
+        var result: [Character] = []
+        for (index, character) in key.enumerated() {
+            var sound = character
+            switch character {
+            case "w": sound = "v"
+            case "c", "q": sound = "k"
+            case "z": sound = "s"
+            case "p" where index + 1 < key.count && key[index + 1] == "h": sound = "f"
+            case "a", "e", "i", "o", "u", "y", "h", "æ", "ø", "œ":
+                guard index == 0 else { continue }
+            default: break
+            }
+            if result.last != sound { result.append(sound) }
+        }
+        return result
+    }
+
+    static func similarity(_ lhs: [Character], _ rhs: [Character]) -> Double {
+        let longer = max(lhs.count, rhs.count)
+        guard longer > 0 else { return 1 }
+        return 1 - Double(editDistance(lhs, rhs)) / Double(longer)
+    }
+
+    private static func editDistance(_ lhs: [Character], _ rhs: [Character]) -> Int {
+        guard !lhs.isEmpty else { return rhs.count }
+        guard !rhs.isEmpty else { return lhs.count }
+        var previous = Array(0...rhs.count)
+        var current = [Int](repeating: 0, count: rhs.count + 1)
+        for i in 1...lhs.count {
+            current[0] = i
+            for j in 1...rhs.count {
+                current[j] = min(
+                    previous[j] + 1,
+                    current[j - 1] + 1,
+                    previous[j - 1] + (lhs[i - 1] == rhs[j - 1] ? 0 : 1)
+                )
+            }
+            swap(&previous, &current)
+        }
+        return previous[rhs.count]
+    }
+}
+
 // MARK: - Model Types
 
 struct WhisperModelDef: Identifiable {
@@ -1436,16 +2336,20 @@ struct WhisperModelDef: Identifiable {
     let displayName: String
     let sizeDescription: String
     let ramRequirement: String
+    /// Set for a model the user imported; nil for the models downloaded from argmaxinc.
+    var importedModel: WhisperKitImportedModel? = nil
 
     /// The Hub repository of the tokenizer WhisperKit loads for this model. WhisperKit picks it
     /// from the model's vocabulary size, which every large-v3 derivative shares with large-v3.
     var tokenizerRepository: String {
-        id.contains("large-v3")
+        if let importedModel { return importedModel.tokenizerRepository ?? "openai/whisper-large-v3" }
+        return id.contains("large-v3")
             ? "openai/whisper-large-v3"
             : id.replacingOccurrences(of: "openai_", with: "openai/")
     }
 
     var isRecommended: Bool {
+        guard importedModel == nil else { return false }
         let ram = ProcessInfo.processInfo.physicalMemory
         let gb = ram / (1024 * 1024 * 1024)
 
@@ -1459,6 +2363,18 @@ struct WhisperModelDef: Identifiable {
         default:
             return false
         }
+    }
+}
+
+extension WhisperModelDef {
+    init(imported model: WhisperKitImportedModel) {
+        self.init(
+            id: model.id,
+            displayName: model.displayName,
+            sizeDescription: model.sizeDescription,
+            ramRequirement: "",
+            importedModel: model
+        )
     }
 }
 
@@ -1655,11 +2571,15 @@ private struct WhisperKitSettingsView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("Models", bundle: bundle)
-                    .font(.subheadline)
-                    .fontWeight(.medium)
+                HStack {
+                    Text("Models", bundle: bundle)
+                        .font(.subheadline)
+                        .fontWeight(.medium)
+                    Spacer()
+                    PluginModelImportButton(importer: plugin, bundle: bundle)
+                }
 
-                ForEach(WhisperKitPlugin.availableModels) { modelDef in
+                ForEach(plugin.modelDefinitions) { modelDef in
                     modelRow(modelDef)
                 }
             }
@@ -1753,9 +2673,18 @@ private struct WhisperKitSettingsView: View {
                             .foregroundStyle(.blue)
                     }
                 }
-                Text("\(modelDef.sizeDescription) - RAM: \(modelDef.ramRequirement)", bundle: bundle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if let importedModel = modelDef.importedModel {
+                    Text("\(modelDef.sizeDescription) - Imported from \(importedModel.origin)", bundle: bundle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(importedModel.origin)
+                } else {
+                    Text("\(modelDef.sizeDescription) - RAM: \(modelDef.ramRequirement)", bundle: bundle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Spacer()
@@ -1825,7 +2754,8 @@ private struct WhisperKitSettingsView: View {
             HStack(spacing: 8) {
                 if isDownloaded, modelDef.id == onDemandModelId, modelState == .notLoaded {
                     PluginModelLoadsOnDemandStatus(bundle: bundle)
-                } else {
+                } else if isDownloaded || modelDef.importedModel == nil {
+                    // An import with missing files cannot be downloaded again, only removed.
                     Button(
                         isDownloaded
                             ? String(localized: "Load", bundle: bundle)
@@ -1853,7 +2783,7 @@ private struct WhisperKitSettingsView: View {
                     )
                 }
 
-                if isDownloaded {
+                if isDownloaded || modelDef.importedModel != nil {
                     Button(String(localized: "Remove", bundle: bundle), role: .destructive) {
                         removeDownloadedModel(modelDef)
                     }
